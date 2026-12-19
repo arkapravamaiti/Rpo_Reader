@@ -1,0 +1,10 @@
+app_name: RepoMind AI
+environment: development
+log_level: INFO
+data_dir: data
+max_file_size_bytes: 1048576
+max_repo_size_bytes: 104857600
+max_files: 10000
+context_token_budget: 4000
+git_timeout_seconds: 10
+gemini_model: gemini-3.5-flash-lite

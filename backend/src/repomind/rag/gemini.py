@@ -1,0 +1,176 @@
+"""Optional Gemini natural-language explanation layer over EvidencePack context."""
+
+from __future__ import annotations
+
+import os
+import time
+from collections.abc import Callable
+
+from repomind.config import Settings
+from repomind.contracts import EvidencePack, GeminiExplanation
+from repomind.rag.context_builder import estimate_tokens
+
+GenerateFn = Callable[[str, str], str]
+_FALLBACK_MODEL = "gemini-3.5-flash-lite"
+
+
+class GeminiClient:
+    """Optional Gemini API wrapper that strictly consumes EvidencePack summaries."""
+
+    def __init__(
+        self,
+        settings: Settings,
+        *,
+        generate_fn: GenerateFn | None = None,
+    ) -> None:
+        self.settings = settings
+        self.api_key = settings.gemini_api_key or os.environ.get("GEMINI_API_KEY")
+        self.model = settings.gemini_model
+        self._generate_fn = generate_fn
+        self._client: object | None = None
+
+    @property
+    def is_configured(self) -> bool:
+        """Return True if a Gemini API key or custom generation callable is available."""
+        return bool(self.api_key or self._generate_fn is not None)
+
+    def _get_genai_client(self):
+        if self._client is None:
+            from google import genai  # lazy import so Gemini SDK is strictly optional
+
+            self._client = genai.Client(api_key=self.api_key)
+        return self._client
+
+    @staticmethod
+    def format_prompt(evidence_pack: EvidencePack) -> str:
+        """Build a concise prompt strictly from the EvidencePack without loading the full repo."""
+        sections: list[str] = [
+            "You are RepoMind AI. Answer the developer question using ONLY the verified code context below.",
+            f"Question: {evidence_pack.query}",
+            f"Snapshot: {evidence_pack.snapshot_id or 'unknown'} (status={evidence_pack.index_status.value})",
+        ]
+
+        if evidence_pack.root_symbols:
+            sections.append("\n## Root Symbols")
+            for sym in evidence_pack.root_symbols:
+                loc = f"{sym.file_path}:{sym.start_line}-{sym.end_line}"
+                sections.append(f"- {sym.qualified_name} [{loc}]\n```python\n{sym.source or sym.signature or ''}\n```")
+
+        if evidence_pack.direct_dependencies:
+            sections.append("\n## Direct Dependencies (Level 1)")
+            for dep in evidence_pack.direct_dependencies:
+                loc = f"{dep.file_path}:{dep.start_line}"
+                line = f"- ({dep.direction or 'related'}) {dep.qualified_name} [{loc}]"
+                if dep.source:
+                    line += f"\n```python\n{dep.source}\n```"
+                sections.append(line)
+
+        if evidence_pack.indirect_dependencies:
+            sections.append("\n## Indirect Dependencies (Level 2+)")
+            for dep in evidence_pack.indirect_dependencies:
+                sections.append(
+                    f"- (depth={dep.depth}) {dep.qualified_name} [{dep.file_path}:{dep.start_line}]"
+                )
+
+        if evidence_pack.relevant_tests:
+            sections.append("\n## Relevant Tests")
+            for test in evidence_pack.relevant_tests:
+                sections.append(f"- {test.qualified_name} [{test.file_path}:{test.start_line}]")
+
+        if evidence_pack.source_evidence:
+            sections.append("\n## Source Evidence")
+            for ev in evidence_pack.source_evidence:
+                sections.append(
+                    f"- {ev.source_qualified_name} -[{ev.relationship.value}]-> "
+                    f"{ev.target_qualified_name} ({ev.file_path}:{ev.line})"
+                )
+
+        if evidence_pack.unresolved_dependencies:
+            sections.append("\n## Unresolved Dependencies")
+            for ev in evidence_pack.unresolved_dependencies:
+                sections.append(
+                    f"- {ev.source_qualified_name} -> {ev.expression or ev.target_qualified_name} "
+                    f"({ev.file_path}:{ev.line})"
+                )
+
+        return "\n".join(sections)
+
+    def generate_from_prompt(
+        self,
+        prompt: str,
+        *,
+        snapshot_id: str | None = None,
+    ) -> GeminiExplanation:
+        """Send a pre-built bounded prompt directly to Gemini with automatic fallback handling."""
+        if not self.is_configured:
+            return GeminiExplanation(
+                enabled=False,
+                model=None,
+                answer=None,
+                snapshot_id=snapshot_id,
+                prompt_tokens_estimated=0,
+                error="Gemini API key not configured; deterministic Graph RAG context returned.",
+            )
+
+        prompt_tokens = estimate_tokens(prompt)
+
+        try:
+            if self._generate_fn is not None:
+                answer = self._generate_fn(self.model, prompt)
+                used_model = self.model
+            else:
+                client = self._get_genai_client()
+                used_model = self.model
+                response = None
+                last_exc: Exception | None = None
+                for attempt in range(2):
+                    try:
+                        response = client.models.generate_content(model=used_model, contents=prompt)
+                        break
+                    except Exception as primary_exc:
+                        last_exc = primary_exc
+                        msg = str(primary_exc)
+                        if "NOT_FOUND" in msg and used_model != _FALLBACK_MODEL:
+                            used_model = _FALLBACK_MODEL
+                            continue
+                        if attempt == 0 and any(
+                            tok in msg.lower()
+                            for tok in ("getaddrinfo", "timed out", "timeout", "connection", "temporarily unavailable", "503", "502")
+                        ):
+                            time.sleep(0.4)
+                            continue
+                        raise
+                if response is None and last_exc is not None:
+                    raise last_exc
+                answer = getattr(response, "text", None) or str(response)
+        except Exception as exc:  # pragma: no cover - external SDK error path
+            return GeminiExplanation(
+                enabled=True,
+                model=self.model,
+                answer=None,
+                snapshot_id=snapshot_id,
+                prompt_tokens_estimated=prompt_tokens,
+                error=str(exc),
+            )
+
+        return GeminiExplanation(
+            enabled=True,
+            model=used_model,
+            answer=answer,
+            snapshot_id=snapshot_id,
+            prompt_tokens_estimated=prompt_tokens,
+        )
+
+    def explain(self, evidence_pack: EvidencePack) -> GeminiExplanation:
+        """Generate an optional natural-language explanation from an EvidencePack."""
+        if not self.is_configured:
+            return GeminiExplanation(
+                enabled=False,
+                model=None,
+                answer=None,
+                snapshot_id=evidence_pack.snapshot_id,
+                prompt_tokens_estimated=0,
+                error="Gemini API key not configured; deterministic Graph RAG context returned.",
+            )
+        prompt = self.format_prompt(evidence_pack)
+        return self.generate_from_prompt(prompt, snapshot_id=evidence_pack.snapshot_id)
