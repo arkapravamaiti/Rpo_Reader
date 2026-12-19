@@ -59,7 +59,6 @@ class DatabaseManager:
             conn = sqlite3.connect(self.db_path, timeout=30.0)
             conn.row_factory = sqlite3.Row
             conn.execute("PRAGMA foreign_keys = ON;")
-            conn.execute("PRAGMA journal_mode = WAL;")
             conn.execute("PRAGMA synchronous = NORMAL;")
             conn.execute("PRAGMA busy_timeout = 5000;")
         except sqlite3.Error as exc:
@@ -92,7 +91,11 @@ class DatabaseManager:
             sql = _load_schema_sql()
             try:
                 with self.connect() as conn:
+                    conn.execute("PRAGMA journal_mode = WAL;")
                     conn.executescript(sql)
+                    edge_cols = {row["name"] for row in conn.execute("PRAGMA table_info(edges)").fetchall()}
+                    if "resolution_category" not in edge_cols:
+                        conn.execute("ALTER TABLE edges ADD COLUMN resolution_category TEXT")
                     conn.execute("PRAGMA foreign_keys = ON;")
                 self._initialized_paths.add(key)
             except StorageError:

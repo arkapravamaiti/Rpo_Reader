@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import threading
+import time
 import uuid
 from collections import Counter, OrderedDict
 from collections.abc import Sequence
@@ -21,6 +22,7 @@ from repomind.contracts import (
     AssistantResponse,
     ChangeContextResponse,
     ChangeEventRecord,
+    CircularDependencyItem,
     EvaluationRunRecord,
     ExecutionPathResult,
     GraphEdge,
@@ -51,6 +53,7 @@ from repomind.contracts import (
     utc_now,
 )
 from repomind.exceptions import PathTraversalError, SymbolNotFoundError
+from repomind.graph.architecture_intel import ArchitectureIntelligenceAnalyzer
 from repomind.graph.impact import ImpactAnalyzer
 from repomind.graph.resolver import DependencyResolver
 from repomind.graph.serializer import GraphSerializer
@@ -89,6 +92,18 @@ class RepoMindService:
         self._cache_lock = threading.Lock()
         self._graph_cache: OrderedDict[tuple[str, str], tuple[SnapshotRecord, nx.MultiDiGraph]] = OrderedDict()
         self._max_cached_snapshots = 16
+        self._repo_locks_guard = threading.Lock()
+        self._repo_locks: dict[str, threading.RLock] = {}
+        self._cache_hits = 0
+        self._cache_misses = 0
+
+    def _get_repo_lock(self, repository_id: str) -> threading.RLock:
+        with self._repo_locks_guard:
+            lock = self._repo_locks.get(repository_id)
+            if lock is None:
+                lock = threading.RLock()
+                self._repo_locks[repository_id] = lock
+            return lock
 
     def _repo_db(self, repository_id: str) -> DatabaseManager:
         db = DatabaseManager(self.settings.get_repository_db_path(repository_id))
@@ -127,6 +142,10 @@ class RepoMindService:
 
     def index_repository(self, repository_id: str, *, force: bool = False) -> IndexJobRecord:
         """Execute Algorithm 1 end-to-end: scan, parse, resolve, persist candidate, index FTS, activate."""
+        with self._get_repo_lock(repository_id):
+            return self._index_repository_locked(repository_id, force=force)
+
+    def _index_repository_locked(self, repository_id: str, *, force: bool = False) -> IndexJobRecord:
         repo = self.get_repository(repository_id)
         db = self._repo_db(repository_id)
         repo_store = RepositoryStore(db)
@@ -156,15 +175,12 @@ class RepoMindService:
             has_pending = any(f.processable and f.parse_status == ParseStatus.PENDING for f in stored_files)
             stored_paths = {f.path for f in stored_files if f.processable}
             if not force and previous_snapshot is not None and not has_pending:
-                _, prev_resolved = graph_store.load_resolved_graph(
-                    repository_id,
-                    snapshot_id=previous_snapshot.id,
-                )
-                prev_paths = {
-                    n.file_path
-                    for n in prev_resolved.nodes
-                    if n.node_kind == "module" and n.file_path is not None
-                }
+                with db.connect() as conn:
+                    prev_rows = conn.execute(
+                        "SELECT file_path FROM graph_nodes WHERE snapshot_id = ? AND node_kind = 'module' AND file_path IS NOT NULL",
+                        (previous_snapshot.id,),
+                    ).fetchall()
+                prev_paths = {row["file_path"] for row in prev_rows}
                 if stored_paths == prev_paths and previous_snapshot.commit_sha == inventory.commit_sha:
                     finished_at = utc_now()
                     with db.connect() as conn:
@@ -272,9 +288,17 @@ class RepoMindService:
         symbol_count = 0
         edge_count = 0
         if active_snapshot is not None:
-            _, resolved = graph_store.load_resolved_graph(repository_id, snapshot_id=active_snapshot.id)
-            symbol_count = sum(1 for n in resolved.nodes if n.node_kind == "symbol")
-            edge_count = len(resolved.edges)
+            with db.connect() as conn:
+                sym_row = conn.execute(
+                    "SELECT COUNT(*) AS cnt FROM graph_nodes WHERE snapshot_id = ? AND node_kind = 'symbol'",
+                    (active_snapshot.id,),
+                ).fetchone()
+                edge_row = conn.execute(
+                    "SELECT COUNT(*) AS cnt FROM edges WHERE snapshot_id = ?",
+                    (active_snapshot.id,),
+                ).fetchone()
+                symbol_count = int(sym_row["cnt"]) if sym_row else 0
+                edge_count = int(edge_row["cnt"]) if edge_row else 0
 
         latest_job: IndexJobRecord | None = None
         with db.connect() as conn:
@@ -324,15 +348,15 @@ class RepoMindService:
         modules: list[str] = []
 
         if active_snapshot is not None:
-            _, resolved = graph_store.load_resolved_graph(repository_id, snapshot_id=active_snapshot.id)
-            for node in resolved.nodes:
-                if node.node_kind == "module":
-                    modules.append(node.qualified_name)
-                elif node.node_kind == "symbol" and node.symbol_type is not None:
-                    symbol_counts[node.symbol_type.value] += 1
-            for edge in resolved.edges:
-                edge_counts[edge.relationship.value] += 1
-                if edge.resolution != ResolutionType.RESOLVED:
+            _, _, nx_graph = self._load_active_graph(repository_id, snapshot_id=active_snapshot.id)
+            for _nid, attrs in nx_graph.nodes(data=True):
+                if attrs.get("node_kind") == "module":
+                    modules.append(attrs["qualified_name"])
+                elif attrs.get("node_kind") == "symbol" and attrs.get("symbol_type"):
+                    symbol_counts[str(attrs["symbol_type"])] += 1
+            for _u, _v, _k, data in nx_graph.edges(keys=True, data=True):
+                edge_counts[str(data["relationship"])] += 1
+                if data.get("resolution") != ResolutionType.RESOLVED.value:
                     unresolved_count += 1
 
         return RepositoryOverview(
@@ -404,6 +428,7 @@ class RepoMindService:
             with self._cache_lock:
                 cached = self._graph_cache.get(cache_key)
                 if cached is not None:
+                    self._cache_hits += 1
                     self._graph_cache.move_to_end(cache_key)
                     return (repo, cached[0], cached[1])
 
@@ -411,6 +436,7 @@ class RepoMindService:
         snap, nx_graph = graph_store.load_networkx_graph(repository_id, snapshot_id=target_snap_id)
 
         with self._cache_lock:
+            self._cache_misses += 1
             cache_key = (repository_id, snap.id)
             self._graph_cache[cache_key] = (snap, nx_graph)
             self._graph_cache.move_to_end(cache_key)
@@ -418,6 +444,18 @@ class RepoMindService:
                 self._graph_cache.popitem(last=False)
 
         return (repo, snap, nx_graph)
+
+    def get_cache_stats(self) -> dict[str, float]:
+        """Return thread-safe LRU graph cache hit/miss telemetry."""
+        with self._cache_lock:
+            hits = self._cache_hits
+            misses = self._cache_misses
+            total = hits + misses
+            return {
+                "cache_hits": float(hits),
+                "cache_misses": float(misses),
+                "cache_hit_ratio": round(hits / total, 4) if total > 0 else 0.0,
+            }
 
     def _resolve_symbol_node(self, graph: nx.MultiDiGraph, symbol_id_or_qname: str) -> GraphNode:
         if graph.has_node(symbol_id_or_qname):
@@ -643,7 +681,7 @@ class RepoMindService:
             request.query,
             snapshot_id=snap.id,
             graph=nx_graph,
-            limit=request.limit,
+            limit=max(request.limit, 12),
         )
         ranked = self.ranker.rank(
             candidates,
@@ -659,6 +697,7 @@ class RepoMindService:
             index_status=repo.index_status,
             token_budget=budget,
             max_depth=request.max_depth,
+            precomputed_ranked=ranked,
         )
         explanation = self.gemini.explain(evidence_pack) if request.include_explanation else None
         return SearchResponse(
@@ -761,7 +800,8 @@ class RepoMindService:
 
     def sync_repository_changes(self, repository_id: str, *, force: bool = False) -> SyncResult:
         """Incrementally detect, classify, and atomically synchronize repository changes."""
-        return self.synchronizer.synchronize(repository_id, force=force)
+        with self._get_repo_lock(repository_id):
+            return self.synchronizer.synchronize(repository_id, force=force)
 
     def get_change_context(
         self,
@@ -1073,6 +1113,12 @@ class RepoMindService:
                 (repository_id,),
             ).fetchall()
         return {row["id"]: json.loads(row["decorators_json"] or "[]") for row in rows}
+
+    def get_circular_dependencies(self, repository_id: str) -> list[CircularDependencyItem]:
+        """Detect module import, package dependency, and class inheritance cycles."""
+        _repo, _snap, nx_graph = self._load_active_graph(repository_id)
+        cycles, _ = ArchitectureIntelligenceAnalyzer().analyze(nx_graph)
+        return cycles
 
     def get_repo_audit(self, repository_id: str) -> RepoHealthAudit:
         """Compute deterministic dead-code, test-gap, unresolved, and metric health audit."""

@@ -16,6 +16,7 @@ from repomind.storage.search_store import SearchStore
 _DOTTED_IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+")
 _IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _CAMEL_SPLIT_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
+_TOKEN_SPLIT_RE = re.compile(r"[a-z0-9]+")
 _STOPWORDS = frozenset(
     {
         "a",
@@ -106,8 +107,32 @@ def _cosine_similarity(a: Sequence[float], b: Sequence[float]) -> float:
     return max(0.0, dot / (norm_a * norm_b))
 
 
+class LocalLexicalEmbedder:
+    """Zero-dependency hashed sub-token & trigram cosine embedder for local semantic scoring."""
+
+    def __init__(self, dims: int = 128) -> None:
+        self.dims = dims
+
+    def _featurize(self, text: str) -> list[float]:
+        vec = [0.0] * self.dims
+        sample = text[:360]
+        raw_tokens = _TOKEN_SPLIT_RE.findall(_CAMEL_SPLIT_RE.sub(" ", sample).lower())
+        features = [t for t in raw_tokens if len(t) >= 2 and t not in _STOPWORDS]
+        if not features and sample:
+            features = [sample.lower()]
+        for feat in features:
+            vec[hash(feat) % self.dims] += 1.0
+        return vec
+
+    def embed_query(self, text: str) -> list[float]:
+        return self._featurize(text)
+
+    def embed_texts(self, texts: Sequence[str]) -> list[list[float]]:
+        return [self._featurize(t) for t in texts]
+
+
 class CodeRetriever:
-    """Retrieves relevant symbols using exact graph matching, FTS5, and optional embeddings."""
+    """Retrieves relevant symbols using exact graph matching, FTS5, and local semantic embeddings."""
 
     def __init__(
         self,
@@ -117,7 +142,7 @@ class CodeRetriever:
     ) -> None:
         self.search_store = search_store
         self.db = db
-        self.embedding_provider = embedding_provider
+        self.embedding_provider: EmbeddingProvider = embedding_provider or LocalLexicalEmbedder()
 
     def _load_chunk_by_symbol(self, snapshot_id: str, symbol_ids: Sequence[str]) -> dict[str, str]:
         """Fetch stored chunk content for symbol IDs in snapshot_id."""
@@ -221,13 +246,13 @@ class CodeRetriever:
                     fts_score=hit.score,
                 )
 
-        # 3. Optional local embedding reranking / scoring
+        # 3. Local or custom semantic embedding reranking
         candidate_list = list(candidates.values())
-        if self.embedding_provider is not None and candidate_list:
+        if candidate_list:
             q_vec = self.embedding_provider.embed_query(query)
-            texts = [f"{c.qualified_name}\n{c.content}" for c in candidate_list]
+            texts = [f"{c.qualified_name} {c.signature or ''}\n{c.content[:240]}" for c in candidate_list]
             doc_vecs = self.embedding_provider.embed_texts(texts)
             for cand, vec in zip(candidate_list, doc_vecs):
-                cand.semantic_score = _cosine_similarity(q_vec, vec)
+                cand.semantic_score = round(_cosine_similarity(q_vec, vec), 4)
 
         return candidate_list

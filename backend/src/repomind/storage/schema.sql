@@ -85,6 +85,7 @@ CREATE TABLE IF NOT EXISTS edges (
     evidence_line INTEGER,
     confidence REAL,
     expression TEXT,
+    resolution_category TEXT,
     PRIMARY KEY (snapshot_id, id),
     FOREIGN KEY (snapshot_id) REFERENCES snapshots(id) ON DELETE CASCADE,
     FOREIGN KEY (evidence_file_id) REFERENCES files(id) ON DELETE SET NULL
@@ -165,8 +166,10 @@ CREATE INDEX IF NOT EXISTS idx_files_repo_hash ON files(repository_id, content_h
 CREATE INDEX IF NOT EXISTS idx_symbols_file_id ON symbols(file_id);
 CREATE INDEX IF NOT EXISTS idx_symbols_qualified_name ON symbols(qualified_name);
 CREATE INDEX IF NOT EXISTS idx_graph_nodes_snapshot_qname ON graph_nodes(snapshot_id, qualified_name);
+CREATE INDEX IF NOT EXISTS idx_graph_nodes_snapshot_kind ON graph_nodes(snapshot_id, node_kind);
 CREATE INDEX IF NOT EXISTS idx_edges_snapshot_source ON edges(snapshot_id, source_id);
 CREATE INDEX IF NOT EXISTS idx_edges_snapshot_target ON edges(snapshot_id, target_id);
+CREATE INDEX IF NOT EXISTS idx_edges_snapshot_rel_res ON edges(snapshot_id, relationship, resolution);
 CREATE INDEX IF NOT EXISTS idx_snapshots_repo_version ON snapshots(repository_id, graph_version);
 CREATE INDEX IF NOT EXISTS idx_code_chunks_snapshot ON code_chunks(snapshot_id, symbol_id);
 CREATE INDEX IF NOT EXISTS idx_change_events_repo ON change_events(repository_id, detected_at);

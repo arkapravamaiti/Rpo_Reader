@@ -40,10 +40,13 @@ from repomind.storage.graph_store import GraphStore
 
 
 class OperationalMetrics(BaseModel):
-    """Latency and token budget operational metrics."""
+    """Latency, caching, and token budget operational metrics."""
 
     cases_evaluated: int = 0
     avg_query_ms: float = 0.0
+    p50_query_ms: float = 0.0
+    p95_query_ms: float = 0.0
+    cache_hit_ratio: float = 0.0
     avg_context_tokens: float = 0.0
     total_benchmark_ms: float = 0.0
 
@@ -88,7 +91,8 @@ class BenchmarkReport(BaseModel):
                 f"- Valid Reference Rate: **{self.citation_metrics.valid_reference_rate:.4f}**",
                 "",
                 "## Operational Efficiency",
-                f"- Avg Query Time: **{self.operational_metrics.avg_query_ms:.2f} ms**",
+                f"- Avg / P50 / P95 Query Time: **{self.operational_metrics.avg_query_ms:.2f} / {self.operational_metrics.p50_query_ms:.2f} / {self.operational_metrics.p95_query_ms:.2f} ms**",
+                f"- Graph Cache Hit Ratio: **{self.operational_metrics.cache_hit_ratio:.2%}**",
                 f"- Avg Context Tokens: **{self.operational_metrics.avg_context_tokens:.1f}**",
             ]
         )
@@ -205,9 +209,25 @@ class BenchmarkRunner:
         )
 
         total_ms = (time.perf_counter() - t0) * 1000.0
+        sorted_timings = sorted(query_timings_ms)
+        if sorted_timings:
+            mid = len(sorted_timings) // 2
+            p50 = sorted_timings[mid] if len(sorted_timings) % 2 == 1 else (sorted_timings[mid - 1] + sorted_timings[mid]) / 2.0
+            p95_idx = min(len(sorted_timings) - 1, int(0.95 * (len(sorted_timings) - 1)))
+            p95 = sorted_timings[p95_idx]
+            avg_ms = sum(sorted_timings) / len(sorted_timings)
+        else:
+            p50 = 0.0
+            p95 = 0.0
+            avg_ms = 0.0
+        cache_stats = self.service.get_cache_stats()
+
         operational_metrics = OperationalMetrics(
             cases_evaluated=len(active_dataset.cases),
-            avg_query_ms=round(sum(query_timings_ms) / len(query_timings_ms), 2) if query_timings_ms else 0.0,
+            avg_query_ms=round(avg_ms, 2),
+            p50_query_ms=round(p50, 2),
+            p95_query_ms=round(p95, 2),
+            cache_hit_ratio=cache_stats.get("cache_hit_ratio", 0.0),
             avg_context_tokens=round(sum(token_counts) / len(token_counts), 1) if token_counts else 0.0,
             total_benchmark_ms=round(total_ms, 2),
         )

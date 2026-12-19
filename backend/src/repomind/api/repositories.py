@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, BackgroundTasks, Depends, Query, Request, status
+from fastapi import APIRouter, BackgroundTasks, Depends, Query, status
+
+from repomind.api.deps import get_service
 
 from repomind.contracts import (
     IndexJobRecord,
@@ -21,11 +23,6 @@ from repomind.exceptions import InvalidRepositoryPathError
 from repomind.services import RepoMindService
 
 router = APIRouter(prefix="/api/repositories", tags=["repositories"])
-
-
-def get_service(request: Request) -> RepoMindService:
-    """Resolve the shared RepoMindService stored on FastAPI app state."""
-    return request.app.state.service
 
 
 @router.post("", response_model=RepositoryRecord, status_code=status.HTTP_201_CREATED)

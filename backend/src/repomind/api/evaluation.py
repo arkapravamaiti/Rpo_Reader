@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import json
 
-from fastapi import APIRouter, Depends, Query, Request
+from fastapi import APIRouter, Depends, Query
 from pydantic import BaseModel
 
+from repomind.api.deps import get_service
 from repomind.contracts import EvaluationRunRecord
 from repomind.evaluation.benchmark import BenchmarkRunner
 from repomind.services import RepoMindService
@@ -19,11 +20,6 @@ class RunEvaluationRequest(BaseModel):
     """Request payload for running a benchmark evaluation against a repository."""
 
     repository_id: str
-
-
-def get_service(request: Request) -> RepoMindService:
-    """Resolve the shared RepoMindService stored on FastAPI app state."""
-    return request.app.state.service
 
 
 @router.get("/runs", response_model=list[EvaluationRunRecord])

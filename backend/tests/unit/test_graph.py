@@ -258,3 +258,82 @@ def test_step_c():
     assert ("entry", "svc") in arch_edges
     assert ("svc", "core") in arch_edges
     assert ("tests.test_svc", "svc") in arch_edges
+
+
+def test_super_attribute_param_di_resolution_and_cycle_safety() -> None:
+    parser = PythonParser()
+    parsed = [
+        parser.parse_source(
+            """\
+import json
+
+class Store:
+    def save(self, val: str) -> str:
+        return json.dumps({"v": val})
+""",
+            file_path="store.py",
+            repository_id="r1",
+        ),
+        parser.parse_source(
+            """\
+from store import Store
+
+class BaseRunner:
+    def run(self) -> str:
+        return "base"
+
+class ChildRunner(BaseRunner):
+    def __init__(self, store: Store) -> None:
+        self.store = store
+
+    def run(self) -> str:
+        base_out = super().run()
+        return self.store.save(base_out)
+
+def get_runner(runner: ChildRunner) -> str:
+    return runner.run()
+
+def Depends(cb):
+    return cb
+
+def endpoint() -> object:
+    return Depends(get_runner)
+""",
+            file_path="runner.py",
+            repository_id="r1",
+        ),
+        parser.parse_source(
+            """\
+class CycleA(CycleB):
+    pass
+
+class CycleB(CycleA):
+    def ping(self) -> None:
+        self.ping()
+""",
+            file_path="cycles.py",
+            repository_id="r1",
+        ),
+    ]
+
+    resolved = DependencyResolver().resolve(parsed, repository_id="r1")
+    graph = GraphBuilder().build(resolved)
+    qname_by_id = {n.id: n.qualified_name for n in resolved.nodes}
+
+    resolved_calls = {
+        (qname_by_id[e.source_id], qname_by_id[e.target_id]): e.resolution_category
+        for e in resolved.edges
+        if e.relationship == RelationshipType.CALLS and e.resolution == ResolutionType.RESOLVED
+    }
+
+    assert resolved_calls[("runner.ChildRunner.run", "runner.BaseRunner.run")] == "super_call"
+    assert resolved_calls[("runner.ChildRunner.run", "store.Store.save")] == "inferred_attr"
+    assert resolved_calls[("runner.get_runner", "runner.ChildRunner.run")] == "inferred_type"
+    assert resolved_calls[("runner.endpoint", "runner.get_runner")] == "callback_ref"
+
+    # Stdlib json.dumps must be classified as stdlib, not unresolved_project
+    json_edges = [e for e in resolved.edges if e.expression == "json.dumps"]
+    assert len(json_edges) == 1
+    assert json_edges[0].resolution_category == "stdlib"
+    assert graph.has_edge(json_edges[0].source_id, json_edges[0].target_id)
+

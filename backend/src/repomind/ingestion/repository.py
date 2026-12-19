@@ -392,17 +392,17 @@ class RepositoryManager:
 
     def get_repository(self, repository_id: str) -> RepositoryRecord:
         """Retrieve a registered repository by ID from SQLite."""
+        repo_db_path = self.settings.get_repository_db_path(repository_id)
+        if repo_db_path.exists():
+            live_repo = self._repo_db(repository_id).get_repository(repository_id)
+            if live_repo is not None:
+                return live_repo
         catalog_repo = self.catalog_db.get_repository(repository_id)
         if catalog_repo is None:
             raise RepositoryNotFoundError(
                 f"Repository '{repository_id}' is not registered.",
                 details={"repository_id": repository_id},
             )
-        repo_db_path = self.settings.get_repository_db_path(repository_id)
-        if repo_db_path.exists():
-            live_repo = self._repo_db(repository_id).get_repository(repository_id)
-            if live_repo is not None:
-                return live_repo
         return catalog_repo
 
     def list_repositories(self) -> list[RepositoryRecord]:

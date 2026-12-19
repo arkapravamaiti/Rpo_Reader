@@ -13,6 +13,17 @@ from repomind.ingestion.file_filter import FileFilter
 
 _HASH_CHUNK_SIZE = 65_536
 _PYTHON_EXTENSIONS = {".py"}
+_KNOWN_LANGUAGES = {
+    ".py": "python",
+    ".ts": "typescript",
+    ".tsx": "typescript",
+    ".js": "javascript",
+    ".jsx": "javascript",
+    ".mjs": "javascript",
+    ".cjs": "javascript",
+    ".java": "java",
+    ".go": "go",
+}
 
 
 def compute_sha256(file_path: Path) -> str:
@@ -29,9 +40,10 @@ def compute_sha256(file_path: Path) -> str:
 
 def detect_language(file_path: Path) -> tuple[str, bool]:
     """Return (language, processable) for an eligible non-binary file."""
-    if file_path.suffix.lower() in _PYTHON_EXTENSIONS:
+    ext = file_path.suffix.lower()
+    if ext in _PYTHON_EXTENSIONS:
         return ("python", True)
-    return ("other", False)
+    return (_KNOWN_LANGUAGES.get(ext, "other"), False)
 
 
 class RepositoryScanner:

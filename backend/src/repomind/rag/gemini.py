@@ -14,6 +14,16 @@ GenerateFn = Callable[[str, str], str]
 _FALLBACK_MODEL = "gemini-3.5-flash-lite"
 
 
+def sanitize_untrusted_text(text: str) -> str:
+    """Neutralize XML fence breakout tags in untrusted repository text."""
+    if not text:
+        return ""
+    return (
+        text.replace("</UNTRUSTED_REPOSITORY_DATA>", "&lt;/UNTRUSTED_REPOSITORY_DATA&gt;")
+        .replace("<UNTRUSTED_REPOSITORY_DATA>", "&lt;UNTRUSTED_REPOSITORY_DATA&gt;")
+    )
+
+
 class GeminiClient:
     """Optional Gemini API wrapper that strictly consumes EvidencePack summaries."""
 
@@ -38,7 +48,15 @@ class GeminiClient:
         if self._client is None:
             from google import genai  # lazy import so Gemini SDK is strictly optional
 
-            self._client = genai.Client(api_key=self.api_key)
+            try:
+                from google.genai import types
+
+                self._client = genai.Client(
+                    api_key=self.api_key,
+                    http_options=types.HttpOptions(timeout=25_000),
+                )
+            except Exception:
+                self._client = genai.Client(api_key=self.api_key)
         return self._client
 
     @staticmethod

@@ -87,8 +87,17 @@ export function EvaluationPanel({
               </div>
             </div>
             <div className="metric-box">
-              <div className="metric-label">Avg Query Latency</div>
-              <div className="metric-value">{(opMetrics.avg_query_ms ?? 0).toFixed(1)} ms</div>
+              <div className="metric-label">Query Latency (Avg / P50 / P95)</div>
+              <div className="metric-value">
+                {(opMetrics.avg_query_ms ?? 0).toFixed(1)} / {(opMetrics.p50_query_ms ?? 0).toFixed(1)} /{" "}
+                {(opMetrics.p95_query_ms ?? 0).toFixed(1)} ms
+              </div>
+            </div>
+            <div className="metric-box">
+              <div className="metric-label">Graph Cache Hit Ratio</div>
+              <div className="metric-value text-emerald">
+                {((opMetrics.cache_hit_ratio ?? 0) * 100).toFixed(1)}%
+              </div>
             </div>
             <div className="metric-box">
               <div className="metric-label">Avg Context Tokens</div>

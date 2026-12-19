@@ -54,6 +54,7 @@ class GraphTraversal:
             evidence_line=data.get("evidence_line"),
             confidence=float(data.get("confidence", 1.0)),
             expression=data.get("expression"),
+            resolution_category=data.get("resolution_category"),
         )
 
     def get_direct_dependencies(

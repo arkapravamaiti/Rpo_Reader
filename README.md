@@ -161,19 +161,26 @@ data/
 | `ingestion/repository.py` | Validates local paths, safely extracts ZIP archives (ZipSlip/symlink guards), clones HTTPS GitHub URLs, detects Git root/SHA, and registers repository metadata. |
 | `ingestion/scanner.py` | Read-only recursive file discovery, streaming SHA-256 hashing, duplicate-path rejection, and file-count/size guardrails. |
 | `ingestion/file_filter.py` | Nested `.gitignore` matcher, built-in directory/binary exclusions, secret-file blocking, invalid-filename check, and symlink-escape protection. |
-| **`parser/`** | **Fault-isolated Python AST parsing and lexical extraction** |
+| **`parser/`** | **Fault-isolated Python AST parsing, lexical extraction, and multi-language adapters** |
 | `parser/__init__.py` | Package marker and exports for AST parsers and extractors. |
 | `parser/python_parser.py` | Fault-isolated `ast.parse` runner converting `.py` files into `ParsedFileResult` objects without failing the whole repo on syntax/encoding errors. |
 | `parser/symbol_extractor.py` | Extracts classes, methods, async methods, functions, async functions, nested functions, signatures, decorators, bases, and line-independent stable symbol IDs. |
-| `parser/call_extractor.py` | Extracts call expressions attributed to enclosing lexical scopes and flags dynamic dispatch/complex calls (`is_dynamic=True`). |
+| `parser/call_extractor.py` | Extracts call expressions (including `super()`, fluent `Cls().method()`, literal string receivers, and dynamic expressions) attributed to enclosing lexical scopes. |
 | `parser/import_extractor.py` | Extracts `import` and `from ... import ...` statements with aliases, relative `level`, and wildcard flags. |
-| **`graph/`** | **Typed directed multigraph resolution, traversal, and serialization** |
+| `parser/type_extractor.py` | Extracts parameter annotations, return types, `self.<attr>` / local constructor bindings, and callback/DI/decorator references (`Depends(...)`). |
+| `parser/analyzers/` | Pluggable multi-language analyzer protocol, registry, Python deep-AST adapter, and structural TypeScript/JavaScript/Java/Go extractors. |
+| `parser/analyzers/__init__.py` | Exposes `LanguageAnalyzerRegistry`, `build_default_registry()`, and language adapters. |
+| `parser/analyzers/base.py` | `LanguageAnalyzer` protocol, `AnalyzerCapability` (`deep_ast` vs `structural`), and `LanguageAnalyzerRegistry` dispatcher. |
+| `parser/analyzers/python_analyzer.py` | `PythonLanguageAnalyzer` wrapping `PythonParser` (`capability="deep_ast"`). |
+| `parser/analyzers/structural_analyzers.py` | Structural class/interface/function/import extractors for TypeScript, JavaScript, Java, and Go without fabricating runtime call graphs. |
+| **`graph/`** | **Typed directed multigraph resolution, traversal, and architecture intelligence** |
 | `graph/__init__.py` | Package marker and exports for graph resolution and traversal. |
-| `graph/resolver.py` | Resolves imports (including monorepo subroots and `src/` layouts), calls, `self`/`cls` inheritance, containment, and evidence-backed `TESTS` edges. |
+| `graph/resolver.py` | Resolves imports (local + stdlib vs external SDK), `super()` MRO calls, inferred `self.<attr>`/param/local calls, callbacks, inheritance, containment, `TESTS`, and structured unresolved categories. |
 | `graph/builder.py` | Constructs and validates structural invariants of `networkx.MultiDiGraph`. |
 | `graph/traversal.py` | Direct caller/callee queries, depth `1..N` BFS traversal, and directed `CALLS` execution path search. |
 | `graph/impact.py` | Computes Level `1..N` blast radius, related tests, and unresolved dependencies around a target symbol. |
 | `graph/serializer.py` | Converts subgraphs and module-level `IMPORTS` architecture projections into API/UI JSON payloads. |
+| `graph/architecture_intel.py` | Tarjan SCC / cycle detector (`module_import`, `package_import`, `inheritance`) and architecture anti-pattern analyzer (God modules, high coupling hubs, structural duplicates). |
 | **`storage/`** | **SQLite + FTS5 persistence and atomic snapshot activation** |
 | `storage/__init__.py` | Package marker and exports for database stores. |
 | `storage/schema.sql` | Authoritative SQLite + FTS5 DDL tables, foreign keys, and indexes. |
@@ -203,8 +210,9 @@ data/
 | **`api/`** | **FastAPI HTTP routes, validation, and static frontend hosting** |
 | `api/__init__.py` | Package marker and exports for API routers. |
 | `api/app.py` | FastAPI factory, `/health`, CORS, structured `ErrorResponse` handlers, and built `frontend/dist` SPA serving. |
+| `api/deps.py` | Shared `get_service` FastAPI dependency injection helper used across all API routers. |
 | `api/repositories.py` | Repository registration (`path` / `github_url`), indexing triggers, status polling, file tree, symbols, and suggested query endpoints. |
-| `api/graph.py` | Architecture graph, module details, symbol details/dependencies/impact/tests, execution paths, and safe source snippet endpoints. |
+| `api/graph.py` | Architecture graph, circular dependency cycles (`/cycles`), module details, symbol details/dependencies/impact/tests, execution paths, and safe source snippet endpoints. |
 | `api/search.py` | `POST /api/search` Graph RAG search endpoint. |
 | `api/changes.py` | Change history, incremental sync trigger, and change-context endpoints. |
 | `api/evaluation.py` | Benchmark evaluation runner and history endpoints. |
@@ -229,6 +237,9 @@ data/
 | `backend/tests/unit/test_storage.py` | Snapshot persistence, atomic activation, previous-snapshot rollback, foreign keys, and FTS5 search. |
 | `backend/tests/unit/test_rag.py` | Symbol chunking, FTS5/exact/embedding hybrid retrieval, ranking, token-budget packing, and mocked Gemini formatting. |
 | `backend/tests/unit/test_assistant.py` | `RepoHealthAuditEngine` heuristics, `RepoAssistant` improvement/metric queries, and polyglot README/file project explanation tests. |
+| `backend/tests/unit/test_hotspots.py` | Direct unit tests for repository IDs, signatures, hashes, incremental caching, edge deduplication, MCP registry specs, and comment/AST marker scanning. |
+| `backend/tests/unit/test_architecture_intel.py` | Circular dependency detection (`module_import`, `package_import`, `inheritance`), lazy-import exclusion, and `/cycles` + `/audit` API contract tests. |
+| `backend/tests/unit/test_analyzers.py` | Multi-language `LanguageAnalyzerRegistry` tests across Python, TypeScript, JavaScript, Java, and Go. |
 | `backend/tests/unit/test_changes.py` | Git diff hunk inspection, debounced queue, body/signature/import change classification, and incremental vs full re-index parity. |
 | `backend/tests/unit/test_evaluation.py` | Deterministic benchmark generation, metrics calculation, intentional graph error detection, and SQLite run persistence. |
 | `backend/tests/integration/` | Cross-layer HTTP & MCP protocol contract tests. |

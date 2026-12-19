@@ -136,18 +136,56 @@ export function AssistantPanel({
             </strong>
           </div>
           <div className="audit-stat">
-            <span className="audit-label">Unresolved (stdlib / dynamic)</span>
-            <strong>
-              {audit.unresolved_breakdown.builtin_or_stdlib_calls} /{" "}
-              <span className="text-amber">{audit.unresolved_breakdown.dynamic_or_attribute_calls}</span>
+            <span className="audit-label">Resolution Coverage</span>
+            <strong className="text-emerald">
+              {((audit.unresolved_breakdown.resolution_coverage ?? 1) * 100).toFixed(1)}%
             </strong>
           </div>
           <div className="audit-stat">
-            <span className="audit-label">Complexity / Stubs</span>
+            <span className="audit-label">Unresolved (stdlib / external / dyn)</span>
             <strong>
-              {audit.complexity_hotspots.length} / {audit.leftover_markers.length}
+              {audit.unresolved_breakdown.builtin_or_stdlib_calls} /{" "}
+              {audit.unresolved_breakdown.external_sdk_calls ?? 0} /{" "}
+              <span className="text-amber">
+                {(audit.unresolved_breakdown.dynamic_dispatch_calls ?? 0) +
+                  (audit.unresolved_breakdown.unresolved_project_calls ??
+                    audit.unresolved_breakdown.dynamic_or_attribute_calls)}
+              </span>
             </strong>
           </div>
+          <div className="audit-stat">
+            <span className="audit-label">Cycles / Arch / Complexity</span>
+            <strong>
+              <span className={(audit.circular_dependencies?.length ?? 0) > 0 ? "text-amber" : "text-emerald"}>
+                {audit.circular_dependencies?.length ?? 0}
+              </span>{" "}
+              / {audit.architecture_findings?.length ?? 0} / {audit.complexity_hotspots.length}
+            </strong>
+          </div>
+        </div>
+      )}
+
+      {audit && (audit.circular_dependencies?.length ?? 0) > 0 && (
+        <div className="asst-findings">
+          <div className="ctx-title">
+            Circular Dependencies Detected ({audit.circular_dependencies?.length})
+          </div>
+          {(audit.circular_dependencies ?? []).slice(0, 4).map((cyc, idx) => (
+            <button
+              key={`${cyc.cycle_path}-${idx}`}
+              type="button"
+              className="asst-finding-card"
+              onClick={() => cyc.files[0] && onJumpToFile(cyc.files[0], 1)}
+            >
+              <div className="asst-finding-top">
+                <span className="badge badge-amber">{cyc.cycle_kind}</span>
+                <strong>{cyc.cycle_path}</strong>
+              </div>
+              <div className="asst-finding-detail">
+                {cyc.explanation} Fix: {cyc.recommended_fix}
+              </div>
+            </button>
+          ))}
         </div>
       )}
 
@@ -218,7 +256,25 @@ export function AssistantPanel({
                           </span>
                         )}
                       </div>
-                      <div className="asst-finding-detail">{f.detail}</div>
+                      <div className="asst-finding-detail">
+                        {f.detail}
+                        {f.recommended_fix ? ` Suggested fix: ${f.recommended_fix}` : ""}
+                      </div>
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              {turn.response && turn.response.citations.length > 0 && (
+                <div className="asst-followups">
+                  {turn.response.citations.slice(0, 6).map((c, idx) => (
+                    <button
+                      key={`${c.file_path}-${c.line}-${idx}`}
+                      type="button"
+                      className="pill-btn"
+                      onClick={() => c.file_path && onJumpToFile(c.file_path, c.line ?? 1)}
+                    >
+                      {c.source_qualified_name.split(".").pop()} → {c.target_qualified_name.split(".").pop()} ({c.file_path}:{c.line ?? 1})
                     </button>
                   ))}
                 </div>

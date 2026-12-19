@@ -193,6 +193,26 @@ class ExtractedCall(BaseModel):
     col_offset: int = Field(default=0, ge=0)
 
 
+class TypeBindingRecord(BaseModel):
+    """Static type annotation or constructor binding extracted within a Python scope."""
+
+    scope_qualified_name: str = Field(..., min_length=1)
+    target_name: str = Field(..., min_length=1)
+    type_expression: str = Field(..., min_length=1)
+    binding_kind: str = Field(..., description="param | attr | local | return_type")
+    line: int = Field(..., ge=1)
+
+
+class ExtractedReference(BaseModel):
+    """Non-call callable/type symbol reference (e.g., Depends(fn), decorator, annotation)."""
+
+    file_path: str = Field(..., min_length=1)
+    scope_qualified_name: str = Field(..., min_length=1)
+    target_expression: str = Field(..., min_length=1)
+    ref_kind: str = Field(..., description="callback_arg | annotation | decorator")
+    line: int = Field(..., ge=1)
+
+
 class ParsedFileResult(BaseModel):
     """Complete AST extraction output for a single Python file."""
 
@@ -203,6 +223,8 @@ class ParsedFileResult(BaseModel):
     symbols: list[ExtractedSymbol] = Field(default_factory=list)
     imports: list[ExtractedImport] = Field(default_factory=list)
     calls: list[ExtractedCall] = Field(default_factory=list)
+    type_bindings: list[TypeBindingRecord] = Field(default_factory=list)
+    references: list[ExtractedReference] = Field(default_factory=list)
 
 
 class GraphNode(BaseModel):
@@ -233,6 +255,7 @@ class GraphEdge(BaseModel):
     evidence_line: int | None = None
     confidence: float = Field(default=1.0, ge=0.0, le=1.0)
     expression: str | None = None
+    resolution_category: str | None = None
 
 
 class ResolvedGraph(BaseModel):
@@ -618,7 +641,7 @@ class ModuleDetailsResponse(BaseModel):
 class AuditFindingItem(BaseModel):
     """Actionable architectural, cleanup, test-gap, or metric finding backed by evidence."""
 
-    category: str  # "unused_code" | "test_gap" | "complexity" | "unresolved" | "metrics" | "leftover_stub"
+    category: str  # "unused_code" | "test_gap" | "complexity" | "unresolved" | "metrics" | "leftover_stub" | "god_module" | "high_coupling" | "duplicate_code" | "circular_dependency"
     severity: str  # "info" | "warning" | "action"
     title: str
     detail: str
@@ -626,14 +649,36 @@ class AuditFindingItem(BaseModel):
     qualified_name: str | None = None
     file_path: str | None = None
     line: int | None = None
+    confidence: float = Field(default=1.0, ge=0.0, le=1.0)
+    evidence: list[str] = Field(default_factory=list)
+    recommended_fix: str | None = None
+
+
+class CircularDependencyItem(BaseModel):
+    """Detected module import cycle, package dependency cycle, or class inheritance cycle."""
+
+    cycle_kind: str  # "module_import" | "package_import" | "inheritance"
+    severity: str  # "warning" | "action"
+    nodes: list[str] = Field(default_factory=list)
+    files: list[str] = Field(default_factory=list)
+    cycle_path: str
+    explanation: str
+    recommended_fix: str
+    confidence: float = Field(default=1.0, ge=0.0, le=1.0)
 
 
 class UnresolvedBreakdown(BaseModel):
-    """Categorized breakdown of unresolved edges so users know what is real vs stdlib."""
+    """Categorized breakdown of unresolved edges separating builtins/stdlib/external/dynamic/project."""
 
     total_unresolved_calls: int = 0
     builtin_or_stdlib_calls: int = 0
     dynamic_or_attribute_calls: int = 0
+    builtin_calls: int = 0
+    stdlib_calls: int = 0
+    external_sdk_calls: int = 0
+    dynamic_dispatch_calls: int = 0
+    unresolved_project_calls: int = 0
+    resolution_coverage: float = 0.0
     top_unresolved_expressions: list[tuple[str, int]] = Field(default_factory=list)
 
 
@@ -649,6 +694,8 @@ class RepoHealthAudit(BaseModel):
     orphan_modules: list[str] = Field(default_factory=list)
     unresolved_breakdown: UnresolvedBreakdown = Field(default_factory=UnresolvedBreakdown)
     metric_recommendations: list[AuditFindingItem] = Field(default_factory=list)
+    circular_dependencies: list[CircularDependencyItem] = Field(default_factory=list)
+    architecture_findings: list[AuditFindingItem] = Field(default_factory=list)
 
 
 class AssistantChatMessage(BaseModel):

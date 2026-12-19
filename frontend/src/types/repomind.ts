@@ -304,12 +304,32 @@ export interface AuditFindingItem {
   qualified_name: string | null;
   file_path: string | null;
   line: number | null;
+  confidence?: number;
+  evidence?: string[];
+  recommended_fix?: string | null;
+}
+
+export interface CircularDependencyItem {
+  cycle_kind: string;
+  severity: string;
+  nodes: string[];
+  files: string[];
+  cycle_path: string;
+  explanation: string;
+  recommended_fix: string;
+  confidence: number;
 }
 
 export interface UnresolvedBreakdown {
   total_unresolved_calls: number;
   builtin_or_stdlib_calls: number;
   dynamic_or_attribute_calls: number;
+  builtin_calls?: number;
+  stdlib_calls?: number;
+  external_sdk_calls?: number;
+  dynamic_dispatch_calls?: number;
+  unresolved_project_calls?: number;
+  resolution_coverage?: number;
   top_unresolved_expressions: [string, number][];
 }
 
@@ -323,6 +343,8 @@ export interface RepoHealthAudit {
   orphan_modules: string[];
   unresolved_breakdown: UnresolvedBreakdown;
   metric_recommendations: AuditFindingItem[];
+  circular_dependencies?: CircularDependencyItem[];
+  architecture_findings?: AuditFindingItem[];
 }
 
 export interface AssistantChatMessage {

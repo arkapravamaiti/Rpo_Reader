@@ -2,17 +2,13 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends
 
+from repomind.api.deps import get_service
 from repomind.contracts import AssistantRequest, AssistantResponse, RepoHealthAudit
 from repomind.services import RepoMindService
 
 router = APIRouter(prefix="/api", tags=["assistant"])
-
-
-def get_service(request: Request) -> RepoMindService:
-    """Resolve the shared RepoMindService stored on FastAPI app state."""
-    return request.app.state.service
 
 
 @router.get("/repositories/{repository_id}/audit", response_model=RepoHealthAudit)

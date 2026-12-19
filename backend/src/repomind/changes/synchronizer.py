@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import threading
 import uuid
 from collections.abc import Callable
+from pathlib import Path
 
 from repomind.changes.change_classifier import ChangeClassifier
 from repomind.changes.git_diff import GitDiffInspector
@@ -36,9 +38,23 @@ class GraphSynchronizer:
         self.resolver = DependencyResolver()
         self.chunker = CodeChunker()
         self._on_sync = on_sync
+        self._locks_guard = threading.Lock()
+        self._repo_locks: dict[str, threading.RLock] = {}
+
+    def _get_repo_lock(self, repository_id: str) -> threading.RLock:
+        with self._locks_guard:
+            lock = self._repo_locks.get(repository_id)
+            if lock is None:
+                lock = threading.RLock()
+                self._repo_locks[repository_id] = lock
+            return lock
 
     def synchronize(self, repository_id: str, *, force: bool = False) -> SyncResult:
         """Scan, incrementally re-parse changed files, validate new snapshot, and swap atomically."""
+        with self._get_repo_lock(repository_id):
+            return self._synchronize_locked(repository_id, force=force)
+
+    def _synchronize_locked(self, repository_id: str, *, force: bool = False) -> SyncResult:
         repo = self.repo_manager.get_repository(repository_id)
         db = DatabaseManager(self.settings.get_repository_db_path(repository_id))
         db.initialize_schema()
@@ -50,11 +66,10 @@ class GraphSynchronizer:
         previous_snapshot = graph_store.get_active_snapshot(repository_id)
         previous_files = repo_store.get_file_inventory(repository_id)
         previous_symbols = graph_store.get_symbols_for_repository(repository_id)
+        candidate_snapshot_id: str | None = None
 
         try:
-            # Scan current repository state on disk without mutating files
             from repomind.ingestion.repository import detect_git_metadata
-            from pathlib import Path
 
             repo_root = Path(repo.root_path)
             git_root, commit_sha = detect_git_metadata(repo_root, self.settings.git_timeout_seconds)
@@ -71,7 +86,6 @@ class GraphSynchronizer:
                 eligible_files=inventory.eligible_files,
                 previous_files=previous_files,
             )
-
             classified = self.classifier.classify(
                 previous_files=previous_files,
                 current_hash_by_path=current_hash_by_path,
@@ -81,7 +95,7 @@ class GraphSynchronizer:
             )
 
             if not force and previous_snapshot is not None and not classified.has_changes:
-                result = SyncResult(
+                return SyncResult(
                     repository_id=repository_id,
                     previous_snapshot_id=previous_snapshot.id,
                     new_snapshot_id=previous_snapshot.id,
@@ -91,51 +105,19 @@ class GraphSynchronizer:
                     classified_changes=classified,
                     events_recorded=0,
                 )
-                return result
 
-            # Resolve full graph using cached unchanged + freshly parsed changed files
-            resolved = self.resolver.resolve(batch.parsed_files, repository_id=repository_id)
-
-            # Persist updated file inventory & parsed symbols, then candidate snapshot
-            stored_files = repo_store.save_file_inventory(repository_id, inventory.eligible_files)
-            graph_store.save_parsed_symbols(repository_id, batch.parsed_files)
-
-            candidate_snapshot = graph_store.save_snapshot(
-                repository_id,
-                resolved,
-                commit_sha=commit_sha,
-                status=IndexStatus.INDEXING,
-                activate=False,
-            )
-            chunks = self.chunker.build_chunks(
-                snapshot_id=candidate_snapshot.id,
+            candidate_snapshot_id, activated = self._build_and_activate_candidate(
+                db=db,
+                repo_store=repo_store,
+                graph_store=graph_store,
+                search_store=search_store,
+                repository_id=repository_id,
                 repo_root=repo_root,
+                commit_sha=commit_sha,
+                eligible_files=inventory.eligible_files,
                 parsed_files=batch.parsed_files,
-                stored_files=stored_files,
             )
-            search_store.replace_snapshot_chunks(candidate_snapshot.id, chunks)
-
-            # Determine if any parsed files failed syntax/encoding -> keep previous snapshot?
-            # Note: single broken file is isolated as FAILED in files, graph remains valid;
-            # only unrecoverable exceptions trigger STALE fallback below.
-            activated = graph_store.activate_snapshot(
-                repository_id,
-                candidate_snapshot.id,
-                status=IndexStatus.READY,
-            )
-
-            # Sync git metadata and catalog DB
-            live_repo = repo_store.require_repository(repository_id).model_copy(
-                update={
-                    "git_root": git_root,
-                    "commit_sha": commit_sha,
-                    "updated_at": utc_now(),
-                }
-            )
-            repo_store.save_repository(live_repo)
-            self.repo_manager.catalog_db.save_repository(live_repo)
-
-            # Record structured change events in SQLite
+            self._update_repo_git_metadata(repo_store, repository_id, git_root=git_root, commit_sha=commit_sha)
             events_recorded = self._record_change_events(
                 db,
                 repository_id=repository_id,
@@ -158,14 +140,96 @@ class GraphSynchronizer:
             return result
 
         except Exception:
-            # Preserve previous valid snapshot and flag index STALE
-            if previous_snapshot is not None:
-                repo_store.update_index_status(repository_id, IndexStatus.STALE)
-            else:
-                repo_store.update_index_status(repository_id, IndexStatus.FAILED)
-            live_repo = repo_store.require_repository(repository_id)
-            self.repo_manager.catalog_db.save_repository(live_repo)
+            self._recover_on_failure(
+                db=db,
+                repo_store=repo_store,
+                repository_id=repository_id,
+                has_previous_snapshot=previous_snapshot is not None,
+                orphaned_snapshot_id=candidate_snapshot_id,
+            )
             raise
+
+    def _build_and_activate_candidate(
+        self,
+        *,
+        db: DatabaseManager,
+        repo_store: RepositoryStore,
+        graph_store: GraphStore,
+        search_store: SearchStore,
+        repository_id: str,
+        repo_root: Path,
+        commit_sha: str | None,
+        eligible_files,
+        parsed_files,
+    ):
+        resolved = self.resolver.resolve(parsed_files, repository_id=repository_id)
+        stored_files = repo_store.save_file_inventory(repository_id, eligible_files)
+        graph_store.save_parsed_symbols(repository_id, parsed_files)
+
+        candidate = graph_store.save_snapshot(
+            repository_id,
+            resolved,
+            commit_sha=commit_sha,
+            status=IndexStatus.INDEXING,
+            activate=False,
+        )
+        chunks = self.chunker.build_chunks(
+            snapshot_id=candidate.id,
+            repo_root=repo_root,
+            parsed_files=parsed_files,
+            stored_files=stored_files,
+        )
+        search_store.replace_snapshot_chunks(candidate.id, chunks)
+        activated = graph_store.activate_snapshot(
+            repository_id,
+            candidate.id,
+            status=IndexStatus.READY,
+        )
+        return candidate.id, activated
+
+    def _update_repo_git_metadata(
+        self,
+        repo_store: RepositoryStore,
+        repository_id: str,
+        *,
+        git_root: str | None,
+        commit_sha: str | None,
+    ) -> None:
+        live_repo = repo_store.require_repository(repository_id).model_copy(
+            update={
+                "git_root": git_root,
+                "commit_sha": commit_sha,
+                "updated_at": utc_now(),
+            }
+        )
+        repo_store.save_repository(live_repo)
+        self.repo_manager.catalog_db.save_repository(live_repo)
+
+    def _recover_on_failure(
+        self,
+        *,
+        db: DatabaseManager,
+        repo_store: RepositoryStore,
+        repository_id: str,
+        has_previous_snapshot: bool,
+        orphaned_snapshot_id: str | None,
+    ) -> None:
+        # Remove partial unactivated candidate snapshot and clean orphaned FTS rows
+        if orphaned_snapshot_id is not None:
+            try:
+                with db.connect() as conn:
+                    conn.execute("DELETE FROM code_chunks_fts WHERE snapshot_id = ?", (orphaned_snapshot_id,))
+                    conn.execute(
+                        "DELETE FROM snapshots WHERE id = ? AND status = ?",
+                        (orphaned_snapshot_id, IndexStatus.INDEXING.value),
+                    )
+            except Exception:
+                pass
+
+        fallback_status = IndexStatus.STALE if has_previous_snapshot else IndexStatus.FAILED
+        repo_store.update_index_status(repository_id, fallback_status)
+        live_repo = repo_store.require_repository(repository_id)
+        self.repo_manager.catalog_db.save_repository(live_repo)
 
     @staticmethod
     def _record_change_events(

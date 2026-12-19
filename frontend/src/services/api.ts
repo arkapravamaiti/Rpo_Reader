@@ -243,6 +243,12 @@ export const repomindApi = {
     );
   },
 
+  getCircularDependencies(repositoryId: string): Promise<import("../types/repomind").CircularDependencyItem[]> {
+    return requestJson<import("../types/repomind").CircularDependencyItem[]>(
+      `/api/repositories/${encodeURIComponent(repositoryId)}/cycles`,
+    );
+  },
+
   askAssistant(
     repositoryId: string,
     question: string,

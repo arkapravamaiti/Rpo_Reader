@@ -16,6 +16,7 @@ from repomind.contracts import (
 from repomind.parser.call_extractor import CallExtractor
 from repomind.parser.import_extractor import ImportExtractor
 from repomind.parser.symbol_extractor import SymbolExtractor
+from repomind.parser.type_extractor import TypeAndReferenceExtractor
 
 
 def derive_module_name(relative_path: str) -> str:
@@ -37,10 +38,12 @@ class PythonParser:
         symbol_extractor: SymbolExtractor | None = None,
         import_extractor: ImportExtractor | None = None,
         call_extractor: CallExtractor | None = None,
+        type_extractor: TypeAndReferenceExtractor | None = None,
     ) -> None:
         self.symbol_extractor = symbol_extractor or SymbolExtractor()
         self.import_extractor = import_extractor or ImportExtractor()
         self.call_extractor = call_extractor or CallExtractor()
+        self.type_extractor = type_extractor or TypeAndReferenceExtractor()
 
     def parse_source(
         self,
@@ -96,6 +99,11 @@ class PythonParser:
             file_path=file_path,
             module_name=module_name,
         )
+        type_bindings, references = self.type_extractor.extract(
+            tree,
+            file_path=file_path,
+            module_name=module_name,
+        )
 
         return ParsedFileResult(
             file_path=file_path,
@@ -104,6 +112,8 @@ class PythonParser:
             symbols=symbols,
             imports=imports,
             calls=calls,
+            type_bindings=type_bindings,
+            references=references,
         )
 
     def parse_file(

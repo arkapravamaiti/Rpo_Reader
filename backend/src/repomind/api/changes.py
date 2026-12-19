@@ -2,17 +2,13 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, Query, Request
+from fastapi import APIRouter, Depends, Query
 
+from repomind.api.deps import get_service
 from repomind.contracts import ChangeContextResponse, ChangeEventRecord, SyncResult
 from repomind.services import RepoMindService
 
 router = APIRouter(prefix="/api/repositories", tags=["changes"])
-
-
-def get_service(request: Request) -> RepoMindService:
-    """Resolve the shared RepoMindService stored on FastAPI app state."""
-    return request.app.state.service
 
 
 @router.get("/{repository_id}/changes", response_model=list[ChangeEventRecord])

@@ -34,7 +34,20 @@ def _classify_callee(func_expr: ast.expr) -> tuple[str, str | None, str | None, 
         return (callee_expression, receiver, callee_name, False)
 
     if isinstance(func_expr, ast.Attribute):
-        # Dynamic receiver such as get_service().process() or items[0].run()
+        if (
+            isinstance(func_expr.value, ast.Call)
+            and isinstance(func_expr.value.func, ast.Name)
+            and func_expr.value.func.id == "super"
+        ):
+            return (f"super().{func_expr.attr}", "super", func_expr.attr, False)
+        if isinstance(func_expr.value, ast.Call):
+            ctor_chain = _extract_attribute_chain(func_expr.value.func)
+            if ctor_chain is not None:
+                ctor_expr = ".".join(ctor_chain)
+                return (f"{ctor_expr}().{func_expr.attr}", f"@call:{ctor_expr}", func_expr.attr, False)
+        if isinstance(func_expr.value, ast.Constant) and isinstance(func_expr.value.value, (str, bytes)):
+            return (ast.unparse(func_expr), "<literal>", func_expr.attr, False)
+        # Dynamic receiver such as items[0].run()
         return (ast.unparse(func_expr), None, func_expr.attr, True)
 
     return (ast.unparse(func_expr), None, None, True)

@@ -222,8 +222,9 @@ class GraphStore:
                     """
                     INSERT INTO edges (
                         snapshot_id, id, source_id, target_id, relationship, resolution,
-                        evidence_file_id, evidence_file_path, evidence_line, confidence, expression
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        evidence_file_id, evidence_file_path, evidence_line, confidence, expression,
+                        resolution_category
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     [
                         (
@@ -238,6 +239,7 @@ class GraphStore:
                             edge.evidence_line,
                             edge.confidence,
                             edge.expression,
+                            edge.resolution_category,
                         )
                         for edge in resolved_graph.edges
                     ],
@@ -392,7 +394,8 @@ class GraphStore:
             edge_rows = conn.execute(
                 """
                 SELECT id, source_id, target_id, relationship, resolution,
-                       evidence_file_path, evidence_line, confidence, expression
+                       evidence_file_path, evidence_line, confidence, expression,
+                       resolution_category
                 FROM edges
                 WHERE snapshot_id = ?
                 ORDER BY COALESCE(evidence_file_path, '') ASC, COALESCE(evidence_line, 0) ASC, id ASC
@@ -428,6 +431,7 @@ class GraphStore:
                 evidence_line=row["evidence_line"],
                 confidence=float(row["confidence"]) if row["confidence"] is not None else 1.0,
                 expression=row["expression"],
+                resolution_category=row["resolution_category"],
             )
             for row in edge_rows
         ]

@@ -110,20 +110,24 @@ class ContextBuilder:
         token_budget: int = 4_000,
         max_roots: int = 2,
         max_depth: int = 3,
+        precomputed_ranked: Sequence[RankedSymbol] | None = None,
     ) -> EvidencePack:
         """Retrieve, rank, traverse, and package bounded Graph RAG context for query."""
-        candidates = self.retriever.retrieve(
-            query,
-            snapshot_id=snapshot_id,
-            graph=graph,
-            limit=12,
-        )
-        ranked_roots: list[RankedSymbol] = self.ranker.rank(
-            candidates,
-            graph=graph,
-            query=query,
-            limit=max(1, max_roots),
-        )
+        if precomputed_ranked is not None:
+            ranked_roots = list(precomputed_ranked)[: max(1, max_roots)]
+        else:
+            candidates = self.retriever.retrieve(
+                query,
+                snapshot_id=snapshot_id,
+                graph=graph,
+                limit=12,
+            )
+            ranked_roots = self.ranker.rank(
+                candidates,
+                graph=graph,
+                query=query,
+                limit=max(1, max_roots),
+            )
 
         if not ranked_roots:
             return EvidencePack(
@@ -172,12 +176,13 @@ class ContextBuilder:
         incoming_sources = {e.source_id for e in impact.incoming}
         outgoing_targets = {e.target_id for e in impact.outgoing}
 
-        # Pre-load chunks for root symbols, level-1 neighbors, and related tests
+        # Pre-load chunks only for symbols whose content is not already cached on ranked_roots
         level1_nodes = impact.levels.get(1, [])
+        have_content = {r.symbol_id for r in ranked_roots if r.content}
         needed_ids = [
-            *(r.symbol_id for r in ranked_roots),
-            *(n.id for n in level1_nodes),
-            *(t.id for t in impact.related_tests),
+            *(r.symbol_id for r in ranked_roots if r.symbol_id not in have_content),
+            *(n.id for n in level1_nodes if n.id not in have_content),
+            *(t.id for t in impact.related_tests if t.id not in have_content),
         ]
         chunk_map = self._load_chunks_for_symbols(snapshot_id, needed_ids)
 
@@ -309,9 +314,36 @@ class ContextBuilder:
                     )
                 )
 
-        # 6. Source evidence and unresolved dependencies
-        evidence_items = [self._edge_to_evidence(graph, edge) for edge in impact.edges]
-        unresolved_items = [self._edge_to_evidence(graph, edge) for edge in impact.unresolved_dependencies]
+        # 6. Deduplicated source evidence and unresolved dependencies
+        evidence_items: list[EvidenceItem] = []
+        seen_evidence: set[tuple[str, str, str, str | None, int | None]] = set()
+        for edge in impact.edges:
+            item = self._edge_to_evidence(graph, edge)
+            ev_key = (
+                item.source_qualified_name,
+                item.target_qualified_name,
+                item.relationship.value,
+                item.file_path,
+                item.line,
+            )
+            if ev_key not in seen_evidence:
+                seen_evidence.add(ev_key)
+                evidence_items.append(item)
+
+        unresolved_items: list[EvidenceItem] = []
+        seen_unres: set[tuple[str, str, str, str | None, int | None]] = set()
+        for edge in impact.unresolved_dependencies:
+            item = self._edge_to_evidence(graph, edge)
+            ev_key = (
+                item.source_qualified_name,
+                item.target_qualified_name,
+                item.relationship.value,
+                item.file_path,
+                item.line,
+            )
+            if ev_key not in seen_unres:
+                seen_unres.add(ev_key)
+                unresolved_items.append(item)
 
         return EvidencePack(
             query=query,

@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, Query, Request
+from fastapi import APIRouter, Depends, Query
+
+from repomind.api.deps import get_service
 
 from repomind.contracts import (
+    CircularDependencyItem,
     ExecutionPathResult,
     GraphNode,
     ImpactAnalysisResult,
@@ -20,11 +23,6 @@ from repomind.graph.traversal import TraversalDirection
 from repomind.services import RepoMindService
 
 router = APIRouter(prefix="/api", tags=["graph"])
-
-
-def get_service(request: Request) -> RepoMindService:
-    """Resolve the shared RepoMindService stored on FastAPI app state."""
-    return request.app.state.service
 
 
 def _resolve_repo_for_symbol(
@@ -77,6 +75,15 @@ def get_execution_path(
 ) -> ExecutionPathResult:
     """Return directed CALLS paths between two symbols."""
     return service.get_execution_path(repository_id, start, target, max_depth=max_depth)
+
+
+@router.get("/repositories/{repository_id}/cycles", response_model=list[CircularDependencyItem])
+def get_circular_dependencies(
+    repository_id: str,
+    service: RepoMindService = Depends(get_service),
+) -> list[CircularDependencyItem]:
+    """Detect module import, package dependency, and class inheritance cycles."""
+    return service.get_circular_dependencies(repository_id)
 
 
 @router.get("/repositories/{repository_id}/module-details", response_model=ModuleDetailsResponse)

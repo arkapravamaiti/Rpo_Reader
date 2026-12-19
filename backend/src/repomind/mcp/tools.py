@@ -6,18 +6,22 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from repomind.contracts import RelationshipType, SearchRequest
 from repomind.exceptions import RepoMindError, RepositoryNotFoundError, SymbolNotFoundError
 from repomind.services import RepoMindService
 
 
-class _RepoIdInput(BaseModel):
+class _StrictMCPInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class _RepoIdInput(_StrictMCPInput):
     repository_id: str = Field(..., min_length=1)
 
 
-class _SearchCodeInput(BaseModel):
+class _SearchCodeInput(_StrictMCPInput):
     repository_id: str = Field(..., min_length=1)
     query: str = Field(..., min_length=1)
     limit: int = Field(default=10, ge=1, le=50)
@@ -25,12 +29,12 @@ class _SearchCodeInput(BaseModel):
     max_depth: int = Field(default=2, ge=1, le=5)
 
 
-class _SymbolInput(BaseModel):
+class _SymbolInput(_StrictMCPInput):
     symbol_id: str = Field(..., min_length=1)
     repository_id: str | None = None
 
 
-class _DependenciesInput(BaseModel):
+class _DependenciesInput(_StrictMCPInput):
     symbol_id: str = Field(..., min_length=1)
     repository_id: str | None = None
     direction: Literal["incoming", "outgoing", "both"] = "both"
@@ -39,7 +43,7 @@ class _DependenciesInput(BaseModel):
     )
 
 
-class _ImpactInput(BaseModel):
+class _ImpactInput(_StrictMCPInput):
     symbol_id: str = Field(..., min_length=1)
     repository_id: str | None = None
     max_depth: int = Field(default=3, ge=1, le=6)
@@ -49,20 +53,20 @@ class _ImpactInput(BaseModel):
     direction: Literal["incoming", "outgoing", "both"] = "both"
 
 
-class _ExecutionPathInput(BaseModel):
+class _ExecutionPathInput(_StrictMCPInput):
     repository_id: str = Field(..., min_length=1)
     start_symbol: str = Field(..., min_length=1)
     target_symbol: str = Field(..., min_length=1)
     max_depth: int = Field(default=8, ge=1, le=20)
 
 
-class _ChangeContextInput(BaseModel):
+class _ChangeContextInput(_StrictMCPInput):
     repository_id: str = Field(..., min_length=1)
     changed_paths: list[str] | None = None
     base_ref: str | None = None
 
 
-class _GraphSnapshotInput(BaseModel):
+class _GraphSnapshotInput(_StrictMCPInput):
     repository_id: str = Field(..., min_length=1)
     view: Literal["architecture", "full"] = "full"
     relationship_types: list[RelationshipType] | None = None
@@ -138,15 +142,22 @@ class MCPToolRegistry:
 
     def _build_specs(self) -> list[ToolSpec]:
         return [
+            *self._repo_and_search_specs(),
+            *self._graph_and_impact_specs(),
+            *self._change_and_status_specs(),
+        ]
+
+    def _repo_and_search_specs(self) -> list[ToolSpec]:
+        return [
             ToolSpec(
                 name="get_repository_overview",
-                description="Get architecture summary, module list, symbol counts, and active snapshot for a repository.",
+                description="Get architecture summary, module list, symbol counts, and active snapshot for a repository (read-only).",
                 input_model=_RepoIdInput,
                 handler=lambda p: self.service.get_repository_overview(p.repository_id).model_dump(mode="json"),
             ),
             ToolSpec(
                 name="search_code",
-                description="Search repository symbols using FTS5 and Graph RAG, returning ranked matches and a bounded EvidencePack.",
+                description="Search repository symbols using FTS5 and Graph RAG, returning ranked matches and a bounded EvidencePack (read-only).",
                 input_model=_SearchCodeInput,
                 handler=lambda p: self.service.search_code(
                     SearchRequest(
@@ -159,9 +170,13 @@ class MCPToolRegistry:
                     )
                 ).model_dump(mode="json"),
             ),
+        ]
+
+    def _graph_and_impact_specs(self) -> list[ToolSpec]:
+        return [
             ToolSpec(
                 name="get_function_details",
-                description="Get metadata, signature, source location, and exact source lines for a function, method, or class.",
+                description="Get metadata, signature, source location, and exact source lines for a function, method, or class (read-only).",
                 input_model=_SymbolInput,
                 handler=lambda p: self.service.get_symbol_details(
                     self._resolve_repo_id(p.symbol_id, p.repository_id),
@@ -170,7 +185,7 @@ class MCPToolRegistry:
             ),
             ToolSpec(
                 name="get_function_dependencies",
-                description="Get direct incoming callers, outgoing callees, and unresolved dependencies for a symbol.",
+                description="Get direct incoming callers, outgoing callees, and unresolved dependencies for a symbol (read-only).",
                 input_model=_DependenciesInput,
                 handler=lambda p: self.service.get_symbol_dependencies(
                     self._resolve_repo_id(p.symbol_id, p.repository_id),
@@ -181,13 +196,13 @@ class MCPToolRegistry:
             ),
             ToolSpec(
                 name="get_impact_analysis",
-                description="Compute Level 1-N dependency impact, related tests, and source evidence around a symbol.",
+                description="Compute Level 1-N dependency impact, related tests, and source evidence around a symbol (read-only).",
                 input_model=_ImpactInput,
                 handler=self._handle_impact,
             ),
             ToolSpec(
                 name="get_execution_path",
-                description="Find directed CALLS execution paths between a start symbol and a target symbol.",
+                description="Find directed CALLS execution paths between a start symbol and a target symbol (read-only).",
                 input_model=_ExecutionPathInput,
                 handler=lambda p: self.service.get_execution_path(
                     p.repository_id,
@@ -198,13 +213,23 @@ class MCPToolRegistry:
             ),
             ToolSpec(
                 name="get_related_tests",
-                description="Find test functions with graph-verified references to a symbol or its direct callers.",
+                description="Find test functions with graph-verified references to a symbol or its direct callers (read-only).",
                 input_model=_SymbolInput,
                 handler=self._handle_related_tests,
             ),
             ToolSpec(
+                name="get_graph_snapshot",
+                description="Retrieve a filtered architecture or dependency graph snapshot (read-only).",
+                input_model=_GraphSnapshotInput,
+                handler=self._handle_graph_snapshot,
+            ),
+        ]
+
+    def _change_and_status_specs(self) -> list[ToolSpec]:
+        return [
+            ToolSpec(
                 name="get_change_context",
-                description="Retrieve changed files, changed symbols, affected callers, and related tests from Git/change history.",
+                description="Retrieve changed files, changed symbols, affected callers, and related tests from Git/change history (read-only).",
                 input_model=_ChangeContextInput,
                 handler=lambda p: self.service.get_change_context(
                     p.repository_id,
@@ -214,15 +239,9 @@ class MCPToolRegistry:
             ),
             ToolSpec(
                 name="get_index_status",
-                description="Check active snapshot ID, graph version, and freshness status (READY/INDEXING/STALE/FAILED).",
+                description="Check active snapshot ID, graph version, and freshness status (READY/INDEXING/STALE/FAILED) (read-only).",
                 input_model=_RepoIdInput,
                 handler=lambda p: self.service.get_index_status(p.repository_id).model_dump(mode="json"),
-            ),
-            ToolSpec(
-                name="get_graph_snapshot",
-                description="Retrieve a filtered architecture or dependency graph snapshot.",
-                input_model=_GraphSnapshotInput,
-                handler=self._handle_graph_snapshot,
             ),
         ]
 

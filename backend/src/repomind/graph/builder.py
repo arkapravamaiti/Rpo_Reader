@@ -53,6 +53,7 @@ class GraphBuilder:
                 evidence_line=edge.evidence_line,
                 confidence=edge.confidence,
                 expression=edge.expression,
+                resolution_category=edge.resolution_category,
             )
 
         self.validate(graph)
