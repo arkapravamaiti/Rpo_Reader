@@ -1,27 +1,41 @@
 import type {
+  ActivityEventItem,
   AssistantChatMessage,
+  AssistantChatResponse,
+  AssistantConversationRecord,
+  AssistantMessageRecord,
   AssistantResponse,
+  AssistantRetrieveResponse,
   ChangeContextResponse,
   ChangeEventRecord,
+  CircularDependencyItem,
   EvaluationRunRecord,
+  ExecutionPathResult,
   ImpactAnalysisResult,
   IndexJobRecord,
   IndexStatusResponse,
   ModuleDetailsResponse,
+  Phase6HistoryItem,
+  Phase6ImpactReport,
   RelationshipType,
   RepoHealthAudit,
   RepositoryOverview,
   RepositoryRecord,
   SearchResponse,
   SerializedGraph,
+  SnapshotDiffSummary,
+  SnapshotRecord,
+  SnapshotSourceDiffResponse,
   SourceSnippetResponse,
   SuggestionItem,
   SymbolDependenciesResponse,
   SymbolDetailsResponse,
   SymbolSummaryItem,
   SyncResult,
+  TextSearchResponse,
   TraversalDirection,
   TreeNode,
+  WorkspaceContext,
 } from "../types/repomind";
 
 const API_BASE = import.meta.env.VITE_API_BASE ?? "";
@@ -185,6 +199,7 @@ export const repomindApi = {
     query: string,
     tokenBudget = 4000,
     maxDepth = 2,
+    includeExplanation = false,
   ): Promise<SearchResponse> {
     return requestJson<SearchResponse>("/api/search", {
       method: "POST",
@@ -194,7 +209,7 @@ export const repomindApi = {
         limit: 12,
         token_budget: tokenBudget,
         max_depth: maxDepth,
-        include_explanation: false,
+        include_explanation: includeExplanation,
       }),
     });
   },
@@ -243,9 +258,87 @@ export const repomindApi = {
     );
   },
 
-  getCircularDependencies(repositoryId: string): Promise<import("../types/repomind").CircularDependencyItem[]> {
-    return requestJson<import("../types/repomind").CircularDependencyItem[]>(
+  getCircularDependencies(repositoryId: string): Promise<CircularDependencyItem[]> {
+    return requestJson<CircularDependencyItem[]>(
       `/api/repositories/${encodeURIComponent(repositoryId)}/cycles`,
+    );
+  },
+
+  getExecutionPath(
+    repositoryId: string,
+    start: string,
+    target: string,
+    maxDepth = 8,
+  ): Promise<ExecutionPathResult> {
+    const params = new URLSearchParams({
+      start,
+      target,
+      max_depth: String(maxDepth),
+    });
+    return requestJson<ExecutionPathResult>(
+      `/api/repositories/${encodeURIComponent(repositoryId)}/paths?${params}`,
+    );
+  },
+
+  listSnapshots(repositoryId: string): Promise<SnapshotRecord[]> {
+    return requestJson<SnapshotRecord[]>(
+      `/api/repositories/${encodeURIComponent(repositoryId)}/snapshots`,
+    );
+  },
+
+  compareSnapshots(
+    repositoryId: string,
+    fromSnapshot: string,
+    toSnapshot: string,
+  ): Promise<SnapshotDiffSummary> {
+    const params = new URLSearchParams({
+      from_snapshot: fromSnapshot,
+      to_snapshot: toSnapshot,
+    });
+    return requestJson<SnapshotDiffSummary>(
+      `/api/repositories/${encodeURIComponent(repositoryId)}/snapshots/compare?${params}`,
+    );
+  },
+
+  getActivity(repositoryId: string, limit = 30): Promise<ActivityEventItem[]> {
+    const params = new URLSearchParams({ limit: String(limit) });
+    return requestJson<ActivityEventItem[]>(
+      `/api/repositories/${encodeURIComponent(repositoryId)}/activity?${params}`,
+    );
+  },
+
+  textSearch(
+    repositoryId: string,
+    query: string,
+    opts?: { language?: string; directory?: string; extension?: string; limit?: number },
+  ): Promise<TextSearchResponse> {
+    const params = new URLSearchParams({
+      q: query,
+      limit: String(opts?.limit ?? 80),
+    });
+    if (opts?.language) params.set("language", opts.language);
+    if (opts?.directory) params.set("directory", opts.directory);
+    if (opts?.extension) params.set("extension", opts.extension);
+    return requestJson<TextSearchResponse>(
+      `/api/repositories/${encodeURIComponent(repositoryId)}/text-search?${params}`,
+    );
+  },
+
+  getSnapshotSourceDiff(
+    repositoryId: string,
+    fromSnapshot: string,
+    toSnapshot: string,
+    filePath: string,
+    symbolId?: string,
+  ): Promise<SnapshotSourceDiffResponse> {
+    const params = new URLSearchParams({
+      from_snapshot: fromSnapshot,
+      to_snapshot: toSnapshot,
+      file_path: filePath,
+    });
+    if (symbolId) params.set("symbol_id", symbolId);
+    return requestJson<SnapshotSourceDiffResponse>(
+      `/api/repositories/${encodeURIComponent(repositoryId)}/snapshots/source-diff?${params}`,
     );
   },
 
@@ -264,5 +357,119 @@ export const repomindApi = {
         token_budget: tokenBudget,
       }),
     });
+  },
+
+  listConversations(repositoryId: string, query?: string): Promise<AssistantConversationRecord[]> {
+    const params = new URLSearchParams({ repository_id: repositoryId });
+    if (query) params.set("q", query);
+    return requestJson<AssistantConversationRecord[]>(`/api/assistant/conversations?${params}`);
+  },
+
+  createConversation(repositoryId: string, title = "New conversation"): Promise<AssistantConversationRecord> {
+    return requestJson<AssistantConversationRecord>("/api/assistant/conversations", {
+      method: "POST",
+      body: JSON.stringify({ repository_id: repositoryId, title }),
+    });
+  },
+
+  getConversation(
+    repositoryId: string,
+    conversationId: string,
+  ): Promise<{ conversation: AssistantConversationRecord; messages: AssistantMessageRecord[] }> {
+    const params = new URLSearchParams({ repository_id: repositoryId });
+    return requestJson(`/api/assistant/conversations/${encodeURIComponent(conversationId)}?${params}`);
+  },
+
+  renameConversation(
+    repositoryId: string,
+    conversationId: string,
+    title: string,
+  ): Promise<AssistantConversationRecord> {
+    return requestJson<AssistantConversationRecord>(
+      `/api/assistant/conversations/${encodeURIComponent(conversationId)}`,
+      {
+        method: "PATCH",
+        body: JSON.stringify({ repository_id: repositoryId, title }),
+      },
+    );
+  },
+
+  deleteConversation(repositoryId: string, conversationId: string): Promise<{ deleted: boolean }> {
+    const params = new URLSearchParams({ repository_id: repositoryId });
+    return requestJson(`/api/assistant/conversations/${encodeURIComponent(conversationId)}?${params}`, {
+      method: "DELETE",
+    });
+  },
+
+  chatAssistant(
+    input: {
+      repository_id: string;
+      question: string;
+      conversation_id?: string | null;
+      workflow?: string | null;
+      context?: WorkspaceContext | null;
+      token_budget?: number;
+      use_gemini?: boolean;
+    },
+    signal?: AbortSignal,
+  ): Promise<AssistantChatResponse> {
+    return requestJson<AssistantChatResponse>("/api/assistant/chat", {
+      method: "POST",
+      body: JSON.stringify(input),
+      signal,
+    });
+  },
+
+  retrieveAssistantEvidence(input: {
+    repository_id: string;
+    question: string;
+    workflow?: string | null;
+    context?: WorkspaceContext | null;
+    token_budget?: number;
+  }): Promise<AssistantRetrieveResponse> {
+    return requestJson<AssistantRetrieveResponse>("/api/assistant/retrieve", {
+      method: "POST",
+      body: JSON.stringify(input),
+    });
+  },
+
+  runPhase6Impact(input: {
+    repository_id: string;
+    input_mode: "snapshot" | "git_diff" | "selection" | "description";
+    base_snapshot_id?: string | null;
+    target_snapshot_id?: string | null;
+    file_paths?: string[];
+    symbol_ids?: string[];
+    description?: string | null;
+    direction?: TraversalDirection;
+    max_depth?: number;
+    include_ai_explanation?: boolean;
+    persist?: boolean;
+  }): Promise<Phase6ImpactReport> {
+    return requestJson<Phase6ImpactReport>("/api/impact/analyze", {
+      method: "POST",
+      body: JSON.stringify(input),
+    });
+  },
+
+  listImpactHistory(repositoryId: string, limit = 25): Promise<Phase6HistoryItem[]> {
+    const params = new URLSearchParams({ repository_id: repositoryId, limit: String(limit) });
+    return requestJson<Phase6HistoryItem[]>(`/api/impact/history?${params}`);
+  },
+
+  getImpactReport(repositoryId: string, analysisId: string): Promise<Phase6ImpactReport> {
+    const params = new URLSearchParams({ repository_id: repositoryId });
+    return requestJson<Phase6ImpactReport>(
+      `/api/impact/${encodeURIComponent(analysisId)}?${params}`,
+    );
+  },
+
+  async exportImpactMarkdown(repositoryId: string, analysisId: string): Promise<string> {
+    const params = new URLSearchParams({ repository_id: repositoryId });
+    const res = await fetch(
+      `${API_BASE}/api/impact/${encodeURIComponent(analysisId)}/report?${params}`,
+    );
+    if (!res.ok) throw new Error(`Export failed (${res.status})`);
+    return res.text();
   },
 };

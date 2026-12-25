@@ -1,0 +1,255 @@
+/* RepoMind Light Liquid Glass Tokens — Single Source of Truth (no raw hex in components) */
+
+:root,
+[data-theme="light"] {
+  color-scheme: light;
+
+  /* Exact requested palette */
+  --bg-page-start: #efe6fb;
+  --bg-page-end: #e0cff5;
+  --bg-page: var(--bg-page-end);
+  --page-gradient: linear-gradient(160deg, var(--bg-page-start) 0%, var(--bg-page-end) 100%);
+  --bg-glass: rgba(255, 255, 255, 0.6);
+  --bg-glass-strong: rgba(255, 255, 255, 0.86);
+  --bg-glass-soft: rgba(248, 243, 254, 0.72);
+  --bg-panel: #f8f3fe;
+  --bg-card: #f8f3fe;
+  --bg-white: #ffffff;
+  --border-color: #d5c4ef;
+  --border-glass: rgba(255, 255, 255, 0.85);
+  --border-subtle: #d5c4ef;
+  --border-strong: #b99ee6;
+  --border: #d5c4ef;
+
+  --accent: #7c3aed;
+  --accent-hover: #6d28d9;
+  --accent-soft: #ede4fd;
+  --accent-strong: #6d28d9;
+  --accent-primary: #7c3aed;
+  --accent-primary-hover: #6d28d9;
+  --accent-primary-soft: #ede4fd;
+  --accent-gradient: linear-gradient(135deg, #8b5cf6 0%, #7c3aed 100%);
+  --accent-glow: 0 6px 18px rgba(124, 58, 237, 0.24);
+  --accent-secondary: #2451b7;
+  --accent-secondary-soft: #dce4fd;
+
+  --ink-heading: #1e1529;
+  --ink-primary: #1e1529;
+  --ink-body: #3d3350;
+  --ink-secondary: #3d3350;
+  --ink-muted: #5f556e;
+
+  --status-success: #146c50;
+  --status-success-soft: #ddf3ea;
+  --status-warning: #8a5300;
+  --status-warning-soft: #fdf0d5;
+  --status-error: #b42318;
+  --status-error-soft: #fde4e1;
+
+  /* 4 pastel architecture groups */
+  --zone-control-fill: #dce4fd;
+  --zone-control-border: #8ea2e8;
+  --zone-control-accent: #4f6bd8;
+
+  --zone-auto-fill: #f8e6dc;
+  --zone-auto-border: #e0a98a;
+  --zone-auto-accent: #c2693f;
+
+  --zone-inspect-fill: #d9ede6;
+  --zone-inspect-border: #86bfad;
+  --zone-inspect-accent: #2f8f76;
+
+  --zone-integ-fill: #f9ddea;
+  --zone-integ-border: #dd93b6;
+  --zone-integ-accent: #b8457f;
+
+  /* Code viewer tokens */
+  --bg-code: #fbf9ff;
+  --ink-code: #2a2238;
+  --syn-keyword: #7c3aed;
+  --syn-string: #146c50;
+  --syn-function: #2451b7;
+  --syn-comment: #6b6280;
+  --syn-number: #8a5300;
+  --syn-decorator: #b8457f;
+  --syn-builtin: #2451b7;
+  --syn-type: #4f6bd8;
+
+  /* Compatibility aliases (prevents any dark leak across existing screens) */
+  --bg-app: var(--bg-panel);
+  --bg-main: var(--bg-panel);
+  --bg-sidebar: var(--bg-glass);
+  --bg-panel-secondary: var(--accent-soft);
+  --bg-elevated: var(--bg-white);
+  --bg-hover: var(--accent-soft);
+  --bg-active: var(--accent-soft);
+  --bg-overlay: rgba(30, 21, 41, 0.24);
+  --text-primary: var(--ink-body);
+  --text-secondary: var(--ink-muted);
+  --text-muted: var(--ink-muted);
+  --success: var(--status-success);
+  --warning: var(--status-warning);
+  --error: var(--status-error);
+
+  /* Graph node compatibility tokens */
+  --graph-root: var(--zone-control-accent);
+  --graph-module: var(--zone-control-accent);
+  --graph-file: var(--zone-inspect-accent);
+  --graph-class: var(--zone-inspect-accent);
+  --graph-function: var(--zone-auto-accent);
+  --graph-external: var(--ink-muted);
+  --graph-storage: var(--zone-integ-accent);
+  --graph-service: var(--zone-control-accent);
+  --graph-error: var(--status-error);
+  --graph-dot: rgba(124, 58, 237, 0.14);
+  --graph-minimap-mask: rgba(243, 234, 253, 0.72);
+  --graph-minimap-node: var(--zone-control-border);
+
+  /* Soft elevation */
+  --shadow-glass: 0 10px 30px rgba(95, 62, 148, 0.09), inset 0 1px 0 rgba(255, 255, 255, 0.9);
+  --shadow-sm: 0 4px 14px rgba(95, 62, 148, 0.07);
+  --shadow-float: 0 14px 34px rgba(74, 42, 118, 0.14), 0 0 0 1px var(--border-color);
+  --shadow-menu: 0 10px 26px rgba(74, 42, 118, 0.12);
+}
+
+/* Optional dark mode — ONLY activated when user explicitly clicks the theme toggle */
+[data-theme="dark"] {
+  color-scheme: dark;
+
+  --bg-page-start: #181126;
+  --bg-page-end: #100b1a;
+  --bg-page: var(--bg-page-end);
+  --page-gradient: linear-gradient(160deg, var(--bg-page-start) 0%, var(--bg-page-end) 100%);
+  --bg-glass: rgba(34, 25, 52, 0.72);
+  --bg-glass-strong: rgba(42, 31, 64, 0.9);
+  --bg-glass-soft: rgba(28, 20, 44, 0.72);
+  --bg-panel: #1f1730;
+  --bg-card: #241b38;
+  --bg-white: #2c2144;
+  --border-color: #463763;
+  --border-glass: rgba(255, 255, 255, 0.12);
+  --border-subtle: #463763;
+  --border-strong: #7c5dc2;
+  --border: #463763;
+
+  --accent: #a855f7;
+  --accent-hover: #9333ea;
+  --accent-soft: #31234d;
+  --accent-strong: #d8b4fe;
+  --accent-primary: #a855f7;
+  --accent-primary-hover: #9333ea;
+  --accent-primary-soft: #31234d;
+  --accent-gradient: linear-gradient(135deg, #a855f7 0%, #7c3aed 100%);
+  --accent-glow: 0 6px 20px rgba(168, 85, 247, 0.36);
+
+  --ink-heading: #f6f1fc;
+  --ink-primary: #f6f1fc;
+  --ink-body: #dfd5ec;
+  --ink-secondary: #dfd5ec;
+  --ink-muted: #b5a7c8;
+
+  --status-success: #5fd6a8;
+  --status-success-soft: rgba(95, 214, 168, 0.16);
+  --status-warning: #f7c768;
+  --status-warning-soft: rgba(247, 199, 104, 0.16);
+  --status-error: #fca5a5;
+  --status-error-soft: rgba(252, 165, 165, 0.16);
+
+  --zone-control-fill: rgba(79, 107, 216, 0.22);
+  --zone-control-border: #7690e8;
+  --zone-control-accent: #9ab0ff;
+  --zone-auto-fill: rgba(194, 105, 63, 0.22);
+  --zone-auto-border: #e0a98a;
+  --zone-auto-accent: #f2bfa0;
+  --zone-inspect-fill: rgba(47, 143, 118, 0.22);
+  --zone-inspect-border: #86bfad;
+  --zone-inspect-accent: #9de0ca;
+  --zone-integ-fill: rgba(184, 69, 127, 0.22);
+  --zone-integ-border: #dd93b6;
+  --zone-integ-accent: #f4b6d3;
+
+  --bg-code: #181226;
+  --ink-code: #ebe3f5;
+  --syn-keyword: #d8b4fe;
+  --syn-string: #86efac;
+  --syn-function: #93c5fd;
+  --syn-comment: #a193b5;
+  --syn-number: #fcd34d;
+  --syn-decorator: #f9a8d4;
+  --syn-builtin: #7dd3fc;
+  --syn-type: #a5b4fc;
+
+  --bg-app: var(--bg-panel);
+  --bg-main: var(--bg-panel);
+  --bg-sidebar: var(--bg-glass);
+  --bg-panel-secondary: var(--accent-soft);
+  --bg-elevated: var(--bg-card);
+  --bg-hover: var(--accent-soft);
+  --bg-active: var(--accent-soft);
+  --bg-overlay: rgba(8, 5, 14, 0.55);
+  --text-primary: var(--ink-body);
+  --text-secondary: var(--ink-muted);
+  --text-muted: var(--ink-muted);
+  --success: var(--status-success);
+  --warning: var(--status-warning);
+  --error: var(--status-error);
+
+  --shadow-glass: 0 14px 36px rgba(0, 0, 0, 0.36);
+  --shadow-sm: 0 6px 16px rgba(0, 0, 0, 0.26);
+  --shadow-float: 0 16px 38px rgba(0, 0, 0, 0.45), 0 0 0 1px var(--border-color);
+  --shadow-menu: 0 12px 26px rgba(0, 0, 0, 0.4);
+}
+
+/* Shared layout, radii, spacing (8px grid) & motion tokens */
+:root {
+  --font-sans: "Archivo", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+
+  --text-body: 14px;
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  --space-8: 32px;
+  --space-10: 40px;
+
+  --radius-sm: 8px;
+  --radius-btn: 10px;
+  --radius-md: 10px;
+  --radius-card: 16px;
+  --radius-workspace: 16px;
+  --radius-modal: 18px;
+  --radius-pill: 999px;
+
+  --topbar-height: 60px;
+  --content-max-width: 1280px;
+
+  --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+  --t-fast: 150ms;
+  --t-base: 200ms;
+  --t-slow: 250ms;
+  --t-button: 160ms;
+  --t-hover: 150ms;
+  --t-dropdown: 180ms;
+  --t-modal: 200ms;
+  --t-panel: 220ms;
+  --t-graph: 240ms;
+
+  --z-sticky: 20;
+  --z-drawer: 40;
+  --z-modal: 60;
+  --z-palette: 80;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}

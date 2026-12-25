@@ -10,7 +10,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from repomind import __version__
-from repomind.api import assistant, changes, evaluation, graph, repositories, search
+from repomind.api import assistant, changes, evaluation, graph, impact, repositories, search, system
 from repomind.config import Settings, configure_logging, get_settings
 from repomind.contracts import ErrorResponse
 from repomind.exceptions import (
@@ -66,6 +66,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         allow_headers=["*"],
     )
 
+    @application.middleware("http")
+    async def add_security_headers(request: Request, call_next):
+        response = await call_next(request)
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["X-Frame-Options"] = "DENY"
+        response.headers["Referrer-Policy"] = "no-referrer"
+        response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
+        return response
+
     @application.exception_handler(RepoMindError)
     async def handle_repomind_error(_request: Request, exc: RepoMindError) -> JSONResponse:
         envelope = ErrorResponse(
@@ -96,6 +105,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     application.include_router(changes.router)
     application.include_router(evaluation.router)
     application.include_router(assistant.router)
+    application.include_router(impact.router)
+    application.include_router(system.router)
 
     # Serve built React dashboard when available (single-port production/demo experience)
     frontend_dist = Path(__file__).resolve().parents[4] / "frontend" / "dist"

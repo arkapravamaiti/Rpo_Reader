@@ -728,3 +728,191 @@ class AssistantResponse(BaseModel):
     evidence_pack: EvidencePack | None = None
 
 
+class SnapshotDiffSummary(BaseModel):
+    """Structural diff between two persisted graph snapshots."""
+
+    repository_id: str
+    from_snapshot: SnapshotRecord
+    to_snapshot: SnapshotRecord
+    added_nodes: list[GraphNode] = Field(default_factory=list)
+    removed_nodes: list[GraphNode] = Field(default_factory=list)
+    modified_nodes: list[GraphNode] = Field(default_factory=list)
+    added_edges: list[GraphEdge] = Field(default_factory=list)
+    removed_edges: list[GraphEdge] = Field(default_factory=list)
+    from_node_count: int = 0
+    to_node_count: int = 0
+    from_edge_count: int = 0
+    to_edge_count: int = 0
+
+
+class ActivityEventItem(BaseModel):
+    """Genuine chronological repository activity derived from persisted SQLite tables."""
+
+    id: str
+    event_type: str  # "import" | "snapshot" | "index_job" | "change" | "evaluation"
+    title: str
+    description: str
+    status: str  # "healthy" | "warning" | "failed" | "running" | "info"
+    timestamp: datetime
+    target_view: str | None = None
+    snapshot_id: str | None = None
+    file_path: str | None = None
+
+
+class TextSearchMatch(BaseModel):
+    """Single exact substring match returned by read-only repository text search."""
+
+    file_path: str
+    language: str
+    line_number: int
+    line_text: str
+    match_start: int
+    match_end: int
+    symbol_id: str | None = None
+    symbol_name: str | None = None
+
+
+class TextSearchResponse(BaseModel):
+    """Exact text search results across indexed safe repository files."""
+
+    repository_id: str
+    snapshot_id: str | None = None
+    query: str
+    total_matches: int
+    truncated: bool = False
+    matches: list[TextSearchMatch] = Field(default_factory=list)
+
+
+class SnapshotSourceDiffResponse(BaseModel):
+    """Read-only source diff for a file or symbol between two persisted snapshots."""
+
+    repository_id: str
+    from_snapshot: SnapshotRecord
+    to_snapshot: SnapshotRecord
+    file_path: str
+    symbol_id: str | None = None
+    symbol_name: str | None = None
+    baseline_available: bool = False
+    target_available: bool = False
+    baseline_source: str = ""
+    target_source: str = ""
+    unified_diff: str = ""
+    added_lines: int = 0
+    removed_lines: int = 0
+    changed_symbols: list[str] = Field(default_factory=list)
+
+
+
+
+
+class WorkspaceContext(BaseModel):
+    """Optional active workspace selection forwarded to the context-aware assistant."""
+
+    file_path: str | None = None
+    symbol_id: str | None = None
+    symbol_name: str | None = None
+    module_id: str | None = None
+    start_line: int | None = None
+    end_line: int | None = None
+    edge_summary: str | None = None
+
+
+class ValidatedCitation(BaseModel):
+    """Citation verified against the active repository inventory and file line bounds."""
+
+    file_path: str
+    start_line: int = 1
+    end_line: int = 1
+    symbol_id: str | None = None
+    symbol_name: str | None = None
+    evidence_type: str = "SOURCE"  # "SOURCE" | "SYMBOL" | "GRAPH_RELATIONSHIP" | "DOCUMENTATION" | "SNAPSHOT_DIFF" | "INFERENCE"
+    retrieval_source: str = "graph"  # "fts5" | "symbol" | "graph" | "security_scan" | "snapshot_diff" | "workspace"
+    snapshot_id: str | None = None
+    verified: bool = False
+    verification_note: str | None = None
+
+
+class AssistantConversationRecord(BaseModel):
+    """Metadata for a persisted, repository-isolated assistant conversation."""
+
+    id: str
+    repository_id: str
+    snapshot_id: str | None = None
+    title: str
+    message_count: int = 0
+    created_at: str
+    updated_at: str
+
+
+class AssistantMessageRecord(BaseModel):
+    """Single persisted user or assistant message inside a conversation."""
+
+    id: str
+    conversation_id: str
+    repository_id: str
+    snapshot_id: str | None = None
+    role: str
+    content: str
+    intent: str | None = None
+    workflow: str | None = None
+    mode: str | None = None
+    model: str | None = None
+    prompt_tokens: int = 0
+    citations: list[ValidatedCitation] = Field(default_factory=list)
+    created_at: str
+
+
+class CreateConversationRequest(BaseModel):
+    repository_id: str = Field(..., min_length=1)
+    title: str = Field(default="New conversation", max_length=120)
+
+
+class RenameConversationRequest(BaseModel):
+    repository_id: str = Field(..., min_length=1)
+    title: str = Field(..., min_length=1, max_length=120)
+
+
+class AssistantChatRequest(BaseModel):
+    """Phase 5 context-aware Graph RAG chat request."""
+
+    repository_id: str = Field(..., min_length=1)
+    question: str = Field(..., min_length=1, max_length=4000)
+    conversation_id: str | None = None
+    workflow: str | None = None
+    context: WorkspaceContext | None = None
+    token_budget: int = Field(default=4_000, ge=200, le=32_000)
+    use_gemini: bool = True
+
+
+class AssistantRetrieveResponse(BaseModel):
+    """Inspectable retrieval payload without calling Gemini."""
+
+    repository_id: str
+    snapshot_id: str | None = None
+    intent: str
+    workflow: str
+    matched_rule: str
+    entities: dict[str, Any] = Field(default_factory=dict)
+    citations: list[ValidatedCitation] = Field(default_factory=list)
+    evidence_pack: EvidencePack | None = None
+    retrieval_ms: float = 0.0
+
+
+class AssistantChatResponse(BaseModel):
+    """Grounded Phase 5 response with validated citations and conversation metadata."""
+
+    conversation_id: str
+    user_message: AssistantMessageRecord
+    assistant_message: AssistantMessageRecord
+    intent: str
+    workflow: str
+    mode: str  # "gemini" | "local"
+    model: str | None = None
+    answer: str
+    citations: list[ValidatedCitation] = Field(default_factory=list)
+    evidence_pack: EvidencePack | None = None
+    suggested_followups: list[str] = Field(default_factory=list)
+    retrieval_ms: float = 0.0
+    generation_ms: float = 0.0
+    token_usage_estimated: int = 0
+    error: str | None = None

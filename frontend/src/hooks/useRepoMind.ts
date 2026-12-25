@@ -1,10 +1,12 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { repomindApi } from "../services/api";
 import type { AssistantTurn } from "../components/AssistantPanel/AssistantPanel";
 import type {
+  ActivityEventItem,
   AssistantChatMessage,
   ChangeContextResponse,
   ChangeEventRecord,
+  CircularDependencyItem,
   EvaluationRunRecord,
   EvidencePack,
   GraphNode,
@@ -17,6 +19,7 @@ import type {
   RepositoryOverview,
   RepositoryRecord,
   SerializedGraph,
+  SnapshotRecord,
   SourceSnippetResponse,
   SuggestionItem,
   SymbolDependenciesResponse,
@@ -62,8 +65,14 @@ export function useRepoMind() {
   const [changeContext, setChangeContext] = useState<ChangeContextResponse | null>(null);
   const [evalRuns, setEvalRuns] = useState<EvaluationRunRecord[]>([]);
   const [audit, setAudit] = useState<RepoHealthAudit | null>(null);
+  const [snapshots, setSnapshots] = useState<SnapshotRecord[]>([]);
+  const [activity, setActivity] = useState<ActivityEventItem[]>([]);
+  const [cycles, setCycles] = useState<CircularDependencyItem[]>([]);
+  const [fullGraph, setFullGraph] = useState<SerializedGraph | null>(null);
+  const [loadingWorkspace, setLoadingWorkspace] = useState(false);
   const [assistantTurns, setAssistantTurns] = useState<AssistantTurn[]>([]);
   const [askingAssistant, setAskingAssistant] = useState(false);
+  const loadSeqRef = useRef(0);
 
   const [loadingRepo, setLoadingRepo] = useState(false);
   const [searching, setSearching] = useState(false);
@@ -86,59 +95,90 @@ export function useRepoMind() {
 
   const loadRepositoryWorkspace = useCallback(
     async (repoId: string, extFlag = includeExternal) => {
+      const seq = ++loadSeqRef.current;
+      setLoadingWorkspace(true);
       setErrorMessage(null);
-      const [ov, st, tr, chg, evs] = await Promise.all([
-        repomindApi.getRepositoryOverview(repoId),
-        repomindApi.getIndexStatus(repoId),
-        repomindApi.getFileTree(repoId),
-        repomindApi.getChanges(repoId),
-        repomindApi.listEvaluationRuns(repoId),
-      ]);
-      setOverview(ov);
-      setStatus(st);
-      setTree(tr);
-      setChanges(chg);
-      setEvalRuns(evs);
-
-      if (st.active_snapshot) {
-        const [syms, sugg, arch, chgCtx, repoAudit] = await Promise.all([
-          repomindApi.listSymbols(repoId),
-          repomindApi.getSuggestions(repoId),
-          repomindApi.getRepositoryGraph(repoId, "architecture", extFlag),
-          repomindApi.getChangeContext(repoId),
-          repomindApi.getRepoAudit(repoId),
+      try {
+        const [ov, st, tr, chg, evs, snaps, acts] = await Promise.all([
+          repomindApi.getRepositoryOverview(repoId),
+          repomindApi.getIndexStatus(repoId),
+          repomindApi.getFileTree(repoId),
+          repomindApi.getChanges(repoId),
+          repomindApi.listEvaluationRuns(repoId),
+          repomindApi.listSnapshots(repoId).catch(() => [] as SnapshotRecord[]),
+          repomindApi.getActivity(repoId, 30).catch(() => [] as ActivityEventItem[]),
         ]);
-        setSymbols(syms);
-        setSuggestions(sugg);
-        setArchGraph(arch);
-        setChangeContext(chgCtx);
-        setAudit(repoAudit);
+        if (seq !== loadSeqRef.current) return;
+        setOverview(ov);
+        setStatus(st);
+        setTree(tr);
+        setChanges(chg);
+        setEvalRuns(evs);
+        setSnapshots(snaps);
+        setActivity(acts);
 
-        // Auto-select first connected module in Architecture view
-        const connectedMod =
-          arch.edges.length > 0
-            ? arch.nodes.find((n) => n.id === arch.edges[0].source_id) ?? arch.nodes[0]
-            : arch.nodes[0];
-        if (connectedMod) {
-          setSelectedModuleId(connectedMod.id);
-        }
+        if (st.active_snapshot) {
+          const [syms, sugg, arch, chgCtx, repoAudit, cycList] = await Promise.all([
+            repomindApi.listSymbols(repoId),
+            repomindApi.getSuggestions(repoId),
+            repomindApi.getRepositoryGraph(repoId, "architecture", extFlag),
+            repomindApi.getChangeContext(repoId),
+            repomindApi.getRepoAudit(repoId),
+            repomindApi.getCircularDependencies(repoId).catch(() => [] as CircularDependencyItem[]),
+          ]);
+          if (seq !== loadSeqRef.current) return;
+          setSymbols(syms);
+          setSuggestions(sugg);
+          setArchGraph(arch);
+          setChangeContext(chgCtx);
+          setAudit(repoAudit);
+          setCycles(cycList);
 
-        // Auto-select top non-test function for Function/Impact graphs
-        const firstSymbol = syms.find((s) => !s.is_test) ?? syms[0];
-        if (firstSymbol) {
-          setSelectedSymbolId(firstSymbol.id);
+          // Preserve selection if it still exists in this repo snapshot
+          setSelectedModuleId((prev) => {
+            if (prev && arch.nodes.some((n) => n.id === prev)) return prev;
+            const connectedMod =
+              arch.edges.length > 0
+                ? arch.nodes.find((n) => n.id === arch.edges[0].source_id) ?? arch.nodes[0]
+                : arch.nodes[0];
+            return connectedMod ? connectedMod.id : null;
+          });
+
+          setSelectedSymbolId((prev) => {
+            if (prev && syms.some((s) => s.id === prev)) return prev;
+            const firstSymbol = syms.find((s) => !s.is_test) ?? syms[0];
+            return firstSymbol ? firstSymbol.id : null;
+          });
+        } else {
+          setSymbols([]);
+          setSuggestions([]);
+          setArchGraph(null);
+          setFullGraph(null);
+          setChangeContext(null);
+          setModuleDetails(null);
+          setAudit(null);
+          setCycles([]);
         }
-      } else {
-        setSymbols([]);
-        setSuggestions([]);
-        setArchGraph(null);
-        setChangeContext(null);
-        setModuleDetails(null);
-        setAudit(null);
+      } finally {
+        if (seq === loadSeqRef.current) {
+          setLoadingWorkspace(false);
+        }
       }
     },
     [includeExternal],
   );
+
+  const loadFullGraph = useCallback(async () => {
+    if (!activeRepoId) return null;
+    try {
+      const fg = await repomindApi.getRepositoryGraph(activeRepoId, "full", true);
+      setFullGraph(fg);
+      return fg;
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : String(err));
+      return null;
+    }
+  }, [activeRepoId]);
 
   useEffect(() => {
     repomindApi
@@ -150,13 +190,25 @@ export function useRepoMind() {
 
   useEffect(() => {
     if (!activeRepoId) return;
+    // Clear previous repository selections immediately so stale symbol/module
+    // IDs never trigger 404 lookups against the newly selected repository.
+    setErrorMessage(null);
+    setSelectedModuleId(null);
+    setSelectedSymbolId(null);
+    setSymbolDetails(null);
+    setModuleDetails(null);
+    setDependencies(null);
+    setImpact(null);
+    setSourceSnippet(null);
+    setHighlightRange(null);
+    setStatus(null);
     setAssistantTurns([]);
     loadRepositoryWorkspace(activeRepoId).catch((err) => setErrorMessage(String(err.message ?? err)));
   }, [activeRepoId, loadRepositoryWorkspace]);
 
   // Load selected module details whenever selectedModuleId changes
   useEffect(() => {
-    if (!activeRepoId || !selectedModuleId || !status?.active_snapshot) return;
+    if (!activeRepoId || !selectedModuleId || !status?.active_snapshot || status.repository_id !== activeRepoId) return;
     let cancelled = false;
     repomindApi
       .getModuleDetails(activeRepoId, selectedModuleId)
@@ -173,7 +225,7 @@ export function useRepoMind() {
 
   // Reload symbol inspection views whenever selectedSymbolId or filters change
   useEffect(() => {
-    if (!activeRepoId || !selectedSymbolId || !status?.active_snapshot) return;
+    if (!activeRepoId || !selectedSymbolId || !status?.active_snapshot || status.repository_id !== activeRepoId) return;
     let cancelled = false;
     (async () => {
       try {
@@ -219,9 +271,9 @@ export function useRepoMind() {
   ]);
 
   const registerAndIndex = useCallback(
-    async (inputValue: string) => {
+    async (inputValue: string): Promise<boolean> => {
       const trimmed = inputValue.trim();
-      if (!trimmed) return;
+      if (!trimmed) return false;
       setLoadingRepo(true);
       setErrorMessage(null);
       try {
@@ -236,15 +288,20 @@ export function useRepoMind() {
         setEvidencePack(null);
         setSearchResults([]);
         setAssistantTurns([]);
-        setActiveRepoId(registered.id);
-        await loadRepositoryWorkspace(registered.id);
+        if (activeRepoId === registered.id) {
+          await loadRepositoryWorkspace(registered.id);
+        } else {
+          setActiveRepoId(registered.id);
+        }
+        return true;
       } catch (err) {
         setErrorMessage(err instanceof Error ? err.message : String(err));
+        return false;
       } finally {
         setLoadingRepo(false);
       }
     },
-    [loadRepositoryWorkspace, refreshRepositories],
+    [activeRepoId, loadRepositoryWorkspace, refreshRepositories],
   );
 
   const reindexActive = useCallback(async () => {
@@ -265,8 +322,12 @@ export function useRepoMind() {
     async (next: boolean) => {
       setIncludeExternal(next);
       if (!activeRepoId) return;
-      const arch = await repomindApi.getRepositoryGraph(activeRepoId, "architecture", next);
-      setArchGraph(arch);
+      try {
+        const arch = await repomindApi.getRepositoryGraph(activeRepoId, "architecture", next);
+        setArchGraph(arch);
+      } catch (err) {
+        setErrorMessage(err instanceof Error ? err.message : String(err));
+      }
     },
     [activeRepoId],
   );
@@ -439,6 +500,12 @@ export function useRepoMind() {
     changeContext,
     evalRuns,
     audit,
+    snapshots,
+    activity,
+    cycles,
+    fullGraph,
+    loadFullGraph,
+    loadingWorkspace,
     assistantTurns,
     askingAssistant,
     askAssistant,

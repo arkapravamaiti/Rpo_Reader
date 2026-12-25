@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import math
 import re
 from collections.abc import Sequence
@@ -121,7 +122,9 @@ class LocalLexicalEmbedder:
         if not features and sample:
             features = [sample.lower()]
         for feat in features:
-            vec[hash(feat) % self.dims] += 1.0
+            digest = hashlib.blake2b(feat.encode("utf-8"), digest_size=4).digest()
+            idx = int.from_bytes(digest, "little") % self.dims
+            vec[idx] += 1.0
         return vec
 
     def embed_query(self, text: str) -> list[float]:

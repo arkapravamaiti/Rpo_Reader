@@ -121,7 +121,7 @@ export function ImpactGraph({
       .filter((e) => added.has(e.source_id) && added.has(e.target_id))
       .map((e) => {
         const isHighlighted = !hoveredNodeId || connectedEdges.has(e.id);
-        const stroke = e.relationship === "TESTS" ? "#047857" : "#1d4ed8";
+        const stroke = e.relationship === "TESTS" ? "var(--graph-class)" : "var(--graph-module)";
         return {
           id: e.id,
           type: "smoothstep",
@@ -131,10 +131,13 @@ export function ImpactGraph({
           animated: Boolean(hoveredNodeId && connectedEdges.has(e.id)),
           style: {
             stroke,
-            strokeWidth: hoveredNodeId && connectedEdges.has(e.id) ? 2.5 : 1.6,
-            opacity: isHighlighted ? 0.95 : 0.14,
+            strokeWidth: hoveredNodeId && connectedEdges.has(e.id) ? 2.4 : 1.6,
+            opacity: isHighlighted ? 0.95 : 0.16,
           },
-          labelStyle: { fontSize: 10, fill: "#111827", fontWeight: 600 },
+          labelBgStyle: { fill: "var(--bg-panel)", fillOpacity: 0.92 },
+          labelBgPadding: [4, 2] as [number, number],
+          labelBgBorderRadius: 4,
+          labelStyle: { fontSize: 10, fill: "var(--ink-primary)", fontWeight: 600 },
           markerEnd: { type: MarkerType.ArrowClosed, color: stroke },
         };
       });
@@ -204,7 +207,7 @@ export function ImpactGraph({
             if (raw && raw.node_kind === "symbol") onSelectNode(raw);
           }}
         >
-          <Background color="#e2e8f0" gap={20} />
+          <Background color="var(--graph-dot)" gap={20} />
           <Controls />
         </ReactFlow>
       </div>

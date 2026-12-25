@@ -121,6 +121,7 @@ export interface GraphEdge {
   evidence_line: number | null;
   confidence: number;
   expression: string | null;
+  resolution_category?: string | null;
 }
 
 export interface SerializedGraph {
@@ -229,12 +230,22 @@ export interface RankedSymbol {
   is_test: boolean;
 }
 
+export interface GeminiExplanation {
+  enabled: boolean;
+  model: string | null;
+  answer: string | null;
+  snapshot_id: string | null;
+  prompt_tokens_estimated: number;
+  error: string | null;
+}
+
 export interface SearchResponse {
   repository_id: string;
   snapshot_id: string | null;
   index_status: IndexStatus;
   results: RankedSymbol[];
   evidence_pack: EvidencePack;
+  explanation?: GeminiExplanation | null;
 }
 
 export interface ChangeEventRecord {
@@ -247,6 +258,32 @@ export interface ChangeEventRecord {
   detected_at: string;
 }
 
+export interface ExecutionPathResult {
+  start_id: string;
+  target_id: string;
+  paths: GraphNode[][];
+  snapshot_id: string | null;
+  index_status: IndexStatus;
+}
+
+export interface SymbolChangeDetail {
+  qualified_name: string;
+  file_path: string;
+  change_kind: string;
+  symbol_type: SymbolType | null;
+  start_line: number | null;
+  end_line: number | null;
+}
+
+export interface ClassifiedChanges {
+  added_files: string[];
+  modified_files: string[];
+  deleted_files: string[];
+  renamed_files: [string, string][];
+  symbol_changes: SymbolChangeDetail[];
+  import_changes: string[];
+}
+
 export interface SyncResult {
   repository_id: string;
   previous_snapshot_id: string | null;
@@ -254,6 +291,7 @@ export interface SyncResult {
   index_status: IndexStatus;
   reparsed_files: string[];
   reused_cached_files: string[];
+  classified_changes?: ClassifiedChanges;
   events_recorded: number;
 }
 
@@ -362,4 +400,212 @@ export interface AssistantResponse {
   suggested_followups: string[];
   audit: RepoHealthAudit;
   evidence_pack: EvidencePack | null;
+}
+
+export interface SnapshotDiffSummary {
+  repository_id: string;
+  from_snapshot: SnapshotRecord;
+  to_snapshot: SnapshotRecord;
+  added_nodes: GraphNode[];
+  removed_nodes: GraphNode[];
+  modified_nodes: GraphNode[];
+  added_edges: GraphEdge[];
+  removed_edges: GraphEdge[];
+  from_node_count: number;
+  to_node_count: number;
+  from_edge_count: number;
+  to_edge_count: number;
+}
+
+export interface ActivityEventItem {
+  id: string;
+  event_type: "import" | "snapshot" | "index_job" | "change" | "evaluation";
+  title: string;
+  description: string;
+  status: "healthy" | "warning" | "failed" | "running" | "info";
+  timestamp: string;
+  target_view: string | null;
+  snapshot_id: string | null;
+  file_path: string | null;
+}
+
+export type GraphLayoutMode = "hierarchical" | "force" | "radial" | "circular";
+
+export interface TextSearchMatch {
+  file_path: string;
+  language: string;
+  line_number: number;
+  line_text: string;
+  match_start: number;
+  match_end: number;
+  symbol_id: string | null;
+  symbol_name: string | null;
+}
+
+export interface TextSearchResponse {
+  repository_id: string;
+  snapshot_id: string | null;
+  query: string;
+  total_matches: number;
+  truncated: boolean;
+  matches: TextSearchMatch[];
+}
+
+export interface SnapshotSourceDiffResponse {
+  repository_id: string;
+  from_snapshot: SnapshotRecord;
+  to_snapshot: SnapshotRecord;
+  file_path: string;
+  symbol_id: string | null;
+  symbol_name: string | null;
+  baseline_available: boolean;
+  target_available: boolean;
+  baseline_source: string;
+  target_source: string;
+  unified_diff: string;
+  added_lines: number;
+  removed_lines: number;
+  changed_symbols: string[];
+}
+
+
+export interface WorkspaceContext {
+  file_path?: string | null;
+  symbol_id?: string | null;
+  symbol_name?: string | null;
+  module_id?: string | null;
+  start_line?: number | null;
+  end_line?: number | null;
+  edge_summary?: string | null;
+}
+
+export interface ValidatedCitation {
+  file_path: string;
+  start_line: number;
+  end_line: number;
+  symbol_id?: string | null;
+  symbol_name?: string | null;
+  evidence_type: string;
+  retrieval_source: string;
+  snapshot_id?: string | null;
+  verified: boolean;
+  verification_note?: string | null;
+}
+
+export interface AssistantConversationRecord {
+  id: string;
+  repository_id: string;
+  snapshot_id: string | null;
+  title: string;
+  message_count: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface AssistantMessageRecord {
+  id: string;
+  conversation_id: string;
+  repository_id: string;
+  snapshot_id: string | null;
+  role: "user" | "assistant";
+  content: string;
+  intent: string | null;
+  workflow: string | null;
+  mode: string | null;
+  model: string | null;
+  prompt_tokens: number;
+  citations: ValidatedCitation[];
+  created_at: string;
+}
+
+export interface AssistantChatResponse {
+  conversation_id: string;
+  user_message: AssistantMessageRecord;
+  assistant_message: AssistantMessageRecord;
+  intent: string;
+  workflow: string;
+  mode: "gemini" | "local";
+  model: string | null;
+  answer: string;
+  citations: ValidatedCitation[];
+  evidence_pack: EvidencePack | null;
+  suggested_followups: string[];
+  retrieval_ms: number;
+  generation_ms: number;
+  token_usage_estimated: number;
+  error: string | null;
+}
+
+export interface AssistantRetrieveResponse {
+  repository_id: string;
+  snapshot_id: string | null;
+  intent: string;
+  workflow: string;
+  matched_rule: string;
+  entities: Record<string, unknown>;
+  citations: ValidatedCitation[];
+  evidence_pack: EvidencePack | null;
+  retrieval_ms: number;
+}
+
+export interface Phase6RiskAssessment {
+  level: "LOW" | "MODERATE" | "HIGH" | "CRITICAL";
+  score: number;
+  factors: Record<string, number>;
+  reasons: string[];
+  formula: string;
+}
+
+export interface Phase6ImpactReport {
+  analysis_id: string;
+  repository_id: string;
+  base_snapshot_id: string | null;
+  target_snapshot_id: string | null;
+  input_mode: "snapshot" | "git_diff" | "selection" | "description";
+  proposed_change: boolean;
+  change_description: string | null;
+  direction: TraversalDirection;
+  max_depth: number;
+  truncated: boolean;
+  created_at: string;
+  changed_files: string[];
+  changed_symbols: string[];
+  changed_nodes: GraphNode[];
+  direct_impact: GraphNode[];
+  indirect_impact: GraphNode[];
+  levels: Record<string, GraphNode[]>;
+  edges: GraphEdge[];
+  relationship_counts: Record<string, number>;
+  affected_files: string[];
+  tests: {
+    direct: GraphNode[];
+    indirect: GraphNode[];
+    uncertain: GraphNode[];
+    suggested_files: string[];
+    scope_disclaimer: string;
+  };
+  api_impact: { qualified_name: string; file_path: string; kind: string; evidence_status: string }[];
+  database_impact: { qualified_name: string; file_path: string; kind: string; evidence_status: string }[];
+  risk: Phase6RiskAssessment;
+  in_cycle: boolean;
+  snapshot_diff_summary: Record<string, number> | null;
+  validation_plan: {
+    suggested_test_files: string[];
+    manual_checks: string[];
+    limitations: string[];
+  };
+  citations: ValidatedCitation[];
+  ai_explanation: string | null;
+}
+
+export interface Phase6HistoryItem {
+  id: string;
+  repository_id: string;
+  base_snapshot_id: string | null;
+  target_snapshot_id: string | null;
+  input_mode: string;
+  risk_level: string;
+  risk_score: number;
+  affected_count: number;
+  created_at: string;
 }

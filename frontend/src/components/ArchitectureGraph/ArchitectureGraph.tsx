@@ -1,12 +1,16 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Background,
   Controls,
   MiniMap,
   ReactFlow,
+  type Edge,
   type Node,
+  type ReactFlowInstance,
 } from "@xyflow/react";
 import type {
+  GraphEdge,
+  GraphLayoutMode,
   GraphNode,
   ModuleDetailsResponse,
   SerializedGraph,
@@ -24,6 +28,24 @@ interface ArchitectureGraphProps {
   onSelectModule: (node: GraphNode) => void;
   onSelectSymbol: (symbol: SymbolSummaryItem) => void;
   onSelectGraphNode: (node: GraphNode) => void;
+  onSelectEdge?: (edge: GraphEdge) => void;
+  onDoubleClickNode?: (node: GraphNode) => void;
+  previewMode?: boolean;
+  layoutMode?: GraphLayoutMode;
+  showMinimap?: boolean;
+  showGrid?: boolean;
+  showNodeLabels?: boolean;
+  showEdgeLabels?: boolean;
+  selectedEdgeId?: string | null;
+  searchMatchIds?: Set<string> | null;
+  cycleNodeIds?: Set<string> | null;
+  pathNodeIds?: Set<string> | null;
+  pathEdgeKeys?: Set<string> | null;
+  depthByNodeId?: Map<string, number> | null;
+  resetSignal?: number;
+  zoomSignal?: { action: "in" | "out" | "fit"; seq: number } | null;
+  onLayoutReady?: (flowNodes: Node[], flowEdges: Edge[]) => void;
+  onZoomChange?: (zoom: number) => void;
 }
 
 const NODE_TYPES = { repoNode: RepoFlowNode };
@@ -37,8 +59,27 @@ export function ArchitectureGraph({
   onSelectModule,
   onSelectSymbol,
   onSelectGraphNode,
+  onSelectEdge,
+  onDoubleClickNode,
+  previewMode = false,
+  layoutMode = "hierarchical",
+  showMinimap = true,
+  showGrid = true,
+  showNodeLabels = true,
+  showEdgeLabels = true,
+  selectedEdgeId = null,
+  searchMatchIds = null,
+  cycleNodeIds = null,
+  pathNodeIds = null,
+  pathEdgeKeys = null,
+  depthByNodeId = null,
+  resetSignal = 0,
+  zoomSignal = null,
+  onLayoutReady,
+  onZoomChange,
 }: ArchitectureGraphProps) {
   const [hoveredNodeId, setHoveredNodeId] = useState<string | null>(null);
+  const rfRef = useRef<ReactFlowInstance | null>(null);
 
   const { flowNodes, flowEdges } = useMemo(() => {
     if (!graph) return { flowNodes: [], flowEdges: [] };
@@ -47,39 +88,81 @@ export function ArchitectureGraph({
       graph.edges,
       selectedModuleId,
       hoveredNodeId,
+      {
+        layoutMode,
+        showNodeLabels,
+        showEdgeLabels,
+        selectedEdgeId,
+        searchMatchIds,
+        cycleNodeIds,
+        pathNodeIds,
+        pathEdgeKeys,
+        depthByNodeId,
+      },
     );
-  }, [graph, selectedModuleId, hoveredNodeId]);
+  }, [
+    graph,
+    selectedModuleId,
+    hoveredNodeId,
+    layoutMode,
+    showNodeLabels,
+    showEdgeLabels,
+    selectedEdgeId,
+    searchMatchIds,
+    cycleNodeIds,
+    pathNodeIds,
+    pathEdgeKeys,
+    depthByNodeId,
+  ]);
+
+  useEffect(() => {
+    onLayoutReady?.(flowNodes, flowEdges);
+  }, [flowNodes, flowEdges, onLayoutReady]);
+
+  useEffect(() => {
+    if (!rfRef.current || resetSignal === 0) return;
+    rfRef.current.fitView({ padding: 0.16, duration: 280 });
+  }, [resetSignal, layoutMode]);
+
+  useEffect(() => {
+    if (!rfRef.current || !zoomSignal) return;
+    if (zoomSignal.action === "in") rfRef.current.zoomIn({ duration: 180 });
+    else if (zoomSignal.action === "out") rfRef.current.zoomOut({ duration: 180 });
+    else rfRef.current.fitView({ padding: 0.16, duration: 260 });
+  }, [zoomSignal]);
 
   if (!graph || graph.nodes.length === 0) {
     return (
       <div className="canvas-empty">
         <h3>Architecture graph unavailable</h3>
-        <p>Register and index a Python repository to inspect module imports and structural boundaries.</p>
+        <p>Architecture data is not available yet. Run repository analysis to inspect modules and relationships.</p>
       </div>
     );
   }
 
   return (
-    <div className="graph-stage">
-      <div className="graph-toolbar">
-        <span className="toolbar-stat">
-          Modules: <strong>{graph.nodes.length}</strong>
-        </span>
-        <span className="toolbar-stat">
-          Import edges: <strong>{graph.edges.length}</strong>
-        </span>
-        <span className="toolbar-hint">
-          Hover or click any module to spotlight connections and view its functions
-        </span>
-        <label className="toolbar-check">
-          <input
-            type="checkbox"
-            checked={includeExternal}
-            onChange={(e) => onToggleExternal(e.target.checked)}
-          />
-          <span>Show external packages</span>
-        </label>
-      </div>
+    <div className={`graph-stage ${previewMode ? "is-preview" : ""}`}>
+      {!previewMode && !onSelectEdge && (
+        <div className="graph-toolbar">
+          <span className="toolbar-stat">
+            Modules: <strong>{graph.nodes.length}</strong>
+          </span>
+          <span className="toolbar-stat">
+            Edges: <strong>{graph.edges.length}</strong>
+          </span>
+          <span className="toolbar-hint">
+            Hover or click any node to spotlight connections
+          </span>
+          <label className="toolbar-check">
+            <input
+              type="checkbox"
+              checked={includeExternal}
+              onChange={(e) => onToggleExternal(e.target.checked)}
+            />
+            <span>Show external packages</span>
+          </label>
+        </div>
+      )}
 
       <div className="flow-container">
         <ReactFlow
@@ -87,129 +170,71 @@ export function ArchitectureGraph({
           edges={flowEdges}
           nodeTypes={NODE_TYPES}
           fitView
-          fitViewOptions={{ padding: 0.16 }}
-          minZoom={0.18}
-          maxZoom={2}
+          fitViewOptions={{ padding: previewMode ? 0.2 : 0.16 }}
+          minZoom={0.12}
+          maxZoom={2.2}
+          onInit={(instance) => {
+            rfRef.current = instance;
+          }}
+          onMoveEnd={(_e, vp) => {
+            onZoomChange?.(Math.round(vp.zoom * 100));
+          }}
           onNodeMouseEnter={(_e, node: Node) => setHoveredNodeId(node.id)}
           onNodeMouseLeave={() => setHoveredNodeId(null)}
           onNodeClick={(_event, node: Node) => {
             const raw = node.data?.node as GraphNode | undefined;
-            if (raw && raw.node_kind === "module") {
+            if (!raw) return;
+            if (raw.node_kind === "module") {
               onSelectModule(raw);
+            } else {
+              onSelectGraphNode(raw);
             }
           }}
+          onNodeDoubleClick={(_event, node: Node) => {
+            const raw = node.data?.node as GraphNode | undefined;
+            if (raw && onDoubleClickNode) onDoubleClickNode(raw);
+          }}
+          onEdgeClick={(_event, edge: Edge) => {
+            const rawEdge = (edge.data as { edge?: GraphEdge } | undefined)?.edge;
+            if (rawEdge && onSelectEdge) onSelectEdge(rawEdge);
+          }}
         >
-          <Background color="#e2e8f0" gap={20} />
-          <Controls />
-          <MiniMap pannable zoomable nodeColor="#cbd5e1" />
+          {showGrid && <Background color="var(--graph-dot)" gap={20} />}
+          {previewMode ? null : <Controls showInteractive={false} />}
+          {!previewMode && showMinimap && (
+            <MiniMap
+              pannable
+              zoomable
+              nodeColor="var(--graph-minimap-node)"
+              maskColor="var(--graph-minimap-mask)"
+            />
+          )}
         </ReactFlow>
       </div>
 
-      {moduleDetails && (
+      {!previewMode && moduleDetails && !onSelectEdge && (
         <div className="connected-strip">
           <div className="connected-strip-header">
-            <div>
-              <strong>{moduleDetails.module.file_path ?? moduleDetails.module.qualified_name}</strong>
-              <span className="subtle-inline">
-                {" "}
-                · {moduleDetails.symbols.length} symbols · {moduleDetails.imported_by.length} upstream ·{" "}
-                {moduleDetails.imports_modules.length} downstream
-              </span>
-            </div>
+            <strong>{moduleDetails.module.file_path ?? moduleDetails.module.qualified_name}</strong>
+            <span className="subtle-inline">
+              {" · "}{moduleDetails.symbols.length} symbols · {moduleDetails.imported_by.length} upstream · {moduleDetails.imports_modules.length} downstream
+            </span>
           </div>
-
           <div className="connected-columns">
             <div className="connected-col">
-              <div className="connected-col-title">
-                Functions &amp; Classes in module ({moduleDetails.symbols.length})
-              </div>
+              <div className="connected-col-title">Functions &amp; Classes ({moduleDetails.symbols.length})</div>
               <div className="connected-chips">
-                {moduleDetails.symbols.length === 0 ? (
-                  <span className="subtle-inline">No functions or classes defined</span>
-                ) : (
-                  moduleDetails.symbols.map((sym) => (
-                    <button
-                      key={sym.id}
-                      type="button"
-                      className="conn-chip conn-chip-fn"
-                      onClick={() => onSelectSymbol(sym)}
-                      title={`${sym.qualified_name} (${sym.caller_count} callers, ${sym.callee_count} callees)`}
-                    >
-                      <span>{sym.name}</span>
-                      <span className="chip-count">
-                        {sym.caller_count}← {sym.callee_count}→
-                      </span>
-                    </button>
-                  ))
-                )}
-              </div>
-            </div>
-
-            <div className="connected-col">
-              <div className="connected-col-title">
-                Connected Modules ({moduleDetails.imported_by.length + moduleDetails.imports_modules.length})
-              </div>
-              <div className="connected-chips">
-                {moduleDetails.imported_by.map((m) => (
+                {moduleDetails.symbols.map((sym) => (
                   <button
-                    key={`in-${m.id}`}
+                    key={sym.id}
                     type="button"
-                    className="conn-chip conn-chip-in"
-                    onClick={() => onSelectModule(m)}
-                    title={`Imported by ${m.qualified_name}`}
+                    className="conn-chip conn-chip-fn"
+                    onClick={() => onSelectSymbol(sym)}
                   >
-                    ← {m.file_path?.split("/").pop() ?? m.name}
+                    <span>{sym.name}</span>
+                    <span className="chip-count">{sym.caller_count}← {sym.callee_count}→</span>
                   </button>
                 ))}
-                {moduleDetails.imports_modules.map((m) => (
-                  <button
-                    key={`out-${m.id}`}
-                    type="button"
-                    className="conn-chip conn-chip-out"
-                    onClick={() => onSelectModule(m)}
-                    title={`Imports ${m.qualified_name}`}
-                  >
-                    → {m.file_path?.split("/").pop() ?? m.name}
-                  </button>
-                ))}
-                {moduleDetails.imported_by.length === 0 && moduleDetails.imports_modules.length === 0 && (
-                  <span className="subtle-inline">No internal module import edges</span>
-                )}
-              </div>
-            </div>
-
-            <div className="connected-col">
-              <div className="connected-col-title">
-                Cross-Module Connected Functions (
-                {moduleDetails.incoming_callers.length + moduleDetails.outgoing_callees.length})
-              </div>
-              <div className="connected-chips">
-                {moduleDetails.incoming_callers.map((fn) => (
-                  <button
-                    key={`cin-${fn.id}`}
-                    type="button"
-                    className="conn-chip conn-chip-in"
-                    onClick={() => onSelectGraphNode(fn)}
-                    title={`Caller: ${fn.qualified_name}`}
-                  >
-                    ← {fn.name}
-                  </button>
-                ))}
-                {moduleDetails.outgoing_callees.map((fn) => (
-                  <button
-                    key={`cout-${fn.id}`}
-                    type="button"
-                    className="conn-chip conn-chip-out"
-                    onClick={() => onSelectGraphNode(fn)}
-                    title={`Callee: ${fn.qualified_name}`}
-                  >
-                    → {fn.name}
-                  </button>
-                ))}
-                {moduleDetails.incoming_callers.length === 0 &&
-                  moduleDetails.outgoing_callees.length === 0 && (
-                    <span className="subtle-inline">No cross-module function calls</span>
-                  )}
               </div>
             </div>
           </div>

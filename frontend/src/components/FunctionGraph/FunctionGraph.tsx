@@ -127,7 +127,7 @@ export function FunctionGraph({
             }
           }}
         >
-          <Background color="#e2e8f0" gap={20} />
+          <Background color="var(--graph-dot)" gap={20} />
           <Controls />
         </ReactFlow>
       </div>

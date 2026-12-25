@@ -174,3 +174,54 @@ CREATE INDEX IF NOT EXISTS idx_snapshots_repo_version ON snapshots(repository_id
 CREATE INDEX IF NOT EXISTS idx_code_chunks_snapshot ON code_chunks(snapshot_id, symbol_id);
 CREATE INDEX IF NOT EXISTS idx_change_events_repo ON change_events(repository_id, detected_at);
 CREATE INDEX IF NOT EXISTS idx_index_jobs_repo ON index_jobs(repository_id, started_at);
+
+
+CREATE TABLE IF NOT EXISTS assistant_conversations (
+    id TEXT PRIMARY KEY,
+    repository_id TEXT NOT NULL,
+    snapshot_id TEXT,
+    title TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY (repository_id) REFERENCES repositories(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS assistant_messages (
+    id TEXT PRIMARY KEY,
+    conversation_id TEXT NOT NULL,
+    repository_id TEXT NOT NULL,
+    snapshot_id TEXT,
+    role TEXT NOT NULL,
+    content TEXT NOT NULL,
+    intent TEXT,
+    workflow TEXT,
+    mode TEXT,
+    model TEXT,
+    prompt_tokens INTEGER NOT NULL DEFAULT 0,
+    citations_json TEXT NOT NULL DEFAULT '[]',
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (conversation_id) REFERENCES assistant_conversations(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_assistant_conv_repo
+    ON assistant_conversations(repository_id, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_assistant_msg_conv
+    ON assistant_messages(conversation_id, created_at ASC);
+
+
+CREATE TABLE IF NOT EXISTS impact_analyses (
+    id TEXT PRIMARY KEY,
+    repository_id TEXT NOT NULL,
+    base_snapshot_id TEXT,
+    target_snapshot_id TEXT,
+    input_mode TEXT NOT NULL,
+    risk_level TEXT NOT NULL,
+    risk_score INTEGER NOT NULL,
+    affected_count INTEGER NOT NULL DEFAULT 0,
+    report_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (repository_id) REFERENCES repositories(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_impact_analyses_repo
+    ON impact_analyses(repository_id, created_at DESC);

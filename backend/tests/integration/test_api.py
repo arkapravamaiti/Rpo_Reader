@@ -213,3 +213,126 @@ def test_full_api_workflow_and_error_contracts(tmp_path: Path) -> None:
     eval_runs = client.get(f"/api/evaluation/runs?repository_id={repo_id}")
     assert eval_runs.status_code == 200
     assert len(eval_runs.json()) == 1
+
+    # 10. Snapshots, compare, and activity endpoints (Phase 2/3)
+    snaps_resp = client.get(f"/api/repositories/{repo_id}/snapshots")
+    assert snaps_resp.status_code == 200
+    snaps = snaps_resp.json()
+    assert len(snaps) == 1
+    snap_id = snaps[0]["id"]
+
+    cmp_resp = client.get(
+        f"/api/repositories/{repo_id}/snapshots/compare",
+        params={"from_snapshot": snap_id, "to_snapshot": snap_id},
+    )
+    assert cmp_resp.status_code == 200
+    cmp_data = cmp_resp.json()
+    assert cmp_data["added_nodes"] == []
+    assert cmp_data["removed_nodes"] == []
+    assert cmp_data["from_node_count"] == cmp_data["to_node_count"]
+
+    activity_resp = client.get(f"/api/repositories/{repo_id}/activity?limit=20")
+    assert activity_resp.status_code == 200
+    ev_types = {e["event_type"] for e in activity_resp.json()}
+    assert "import" in ev_types
+    assert "snapshot" in ev_types
+    assert "evaluation" in ev_types
+
+
+def test_full_graph_snapshot_prioritizes_connected_internal_nodes(tmp_path: Path) -> None:
+    repo = tmp_path / "ext_heavy_repo"
+    _write(
+        repo / "app" / "core.py",
+        """\
+import json
+import os
+import sys
+import pathlib
+import collections
+import itertools
+import functools
+import datetime
+
+
+def helper(value: str) -> str:
+    return json.dumps({"v": value, "cwd": os.getcwd(), "py": sys.version})
+
+
+def entry(value: str) -> str:
+    return helper(value)
+""",
+    )
+    settings = get_settings(data_dir=tmp_path / "repomind_data")
+    app = create_app(settings)
+    client = TestClient(app)
+
+    reg = client.post("/api/repositories", json={"path": str(repo)})
+    assert reg.status_code == 201
+    repo_id = reg.json()["id"]
+    idx = client.post(f"/api/repositories/{repo_id}/index")
+    assert idx.status_code == 202
+
+    # Tight max_nodes must return connected internal nodes and edges rather than
+    # alphabetically leading disconnected ext:* nodes.
+    resp = client.get(
+        f"/api/repositories/{repo_id}/graph",
+        params={"view": "full", "max_nodes": 3, "include_unresolved": "true"},
+    )
+    assert resp.status_code == 200
+    data = resp.json()
+    assert len(data["nodes"]) == 3
+    assert all(n["node_kind"] != "external" for n in data["nodes"])
+    assert len(data["edges"]) >= 1
+
+
+def test_text_search_and_snapshot_source_diff(tmp_path: Path) -> None:
+    repo = tmp_path / "search_diff_repo"
+    _write(
+        repo / "pkg" / "math_ops.py",
+        """\
+def add_values(a: int, b: int) -> int:
+    \"\"\"Add two integers.\"\"\"
+    return a + b
+""",
+    )
+    _write(repo / ".env", "API_KEY=super_secret_token_should_never_leak\n")
+
+    settings = get_settings(data_dir=tmp_path / "repomind_data")
+    app = create_app(settings)
+    client = TestClient(app)
+
+    reg = client.post("/api/repositories", json={"path": str(repo)})
+    assert reg.status_code == 201
+    repo_id = reg.json()["id"]
+    idx = client.post(f"/api/repositories/{repo_id}/index")
+    assert idx.status_code == 202
+
+    # Exact text search finds Python code and skips .env secrets
+    hit_resp = client.get(f"/api/repositories/{repo_id}/text-search", params={"q": "Add two integers"})
+    assert hit_resp.status_code == 200
+    hit_data = hit_resp.json()
+    assert hit_data["total_matches"] == 1
+    assert hit_data["matches"][0]["file_path"] == "pkg/math_ops.py"
+    assert hit_data["matches"][0]["symbol_name"] == "pkg.math_ops.add_values"
+
+    secret_resp = client.get(f"/api/repositories/{repo_id}/text-search", params={"q": "super_secret_token"})
+    assert secret_resp.status_code == 200
+    assert secret_resp.json()["total_matches"] == 0
+
+    # Snapshot source diff across same snapshot returns clean 0-line diff
+    snaps = client.get(f"/api/repositories/{repo_id}/snapshots").json()
+    snap_id = snaps[0]["id"]
+    diff_resp = client.get(
+        f"/api/repositories/{repo_id}/snapshots/source-diff",
+        params={
+            "from_snapshot": snap_id,
+            "to_snapshot": snap_id,
+            "file_path": "pkg/math_ops.py",
+        },
+    )
+    assert diff_resp.status_code == 200
+    diff = diff_resp.json()
+    assert diff["baseline_available"] is True
+    assert diff["target_available"] is True
+    assert diff["added_lines"] == 0
+    assert diff["removed_lines"] == 0

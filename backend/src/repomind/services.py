@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import difflib
 import json
 import threading
 import time
@@ -18,8 +19,14 @@ from repomind.changes.incremental_indexer import IncrementalIndexer
 from repomind.changes.synchronizer import GraphSynchronizer
 from repomind.config import Settings
 from repomind.contracts import (
+    ActivityEventItem,
+    AssistantChatRequest,
+    AssistantChatResponse,
+    AssistantConversationRecord,
+    AssistantMessageRecord,
     AssistantRequest,
     AssistantResponse,
+    AssistantRetrieveResponse,
     ChangeContextResponse,
     ChangeEventRecord,
     CircularDependencyItem,
@@ -41,7 +48,9 @@ from repomind.contracts import (
     SearchRequest,
     SearchResponse,
     SerializedGraph,
+    SnapshotDiffSummary,
     SnapshotRecord,
+    SnapshotSourceDiffResponse,
     SourceSnippetResponse,
     SuggestionItem,
     SymbolDependenciesResponse,
@@ -49,7 +58,11 @@ from repomind.contracts import (
     SymbolSummaryItem,
     SymbolType,
     SyncResult,
+    TextSearchMatch,
+    TextSearchResponse,
     TreeNode,
+    ValidatedCitation,
+    WorkspaceContext,
     utc_now,
 )
 from repomind.exceptions import PathTraversalError, SymbolNotFoundError
@@ -62,10 +75,18 @@ from repomind.ingestion.repository import RepositoryManager
 from repomind.parser.python_parser import PythonParser
 from repomind.rag.assistant import RepoAssistant, RepoHealthAuditEngine
 from repomind.rag.chunker import CodeChunker
+from repomind.rag.citation_validator import validate_citations
 from repomind.rag.context_builder import ContextBuilder
-from repomind.rag.gemini import GeminiClient
+from repomind.rag.gemini import GeminiClient, sanitize_untrusted_text
+from repomind.rag.query_classifier import classify_query
 from repomind.rag.ranker import ContextRanker
 from repomind.rag.retriever import CodeRetriever
+from repomind.rag.workflows import (
+    followups_for_workflow,
+    scan_security_leads,
+    workflow_format_instructions,
+)
+from repomind.storage.conversation_store import ConversationStore
 from repomind.storage.database import DatabaseManager
 from repomind.storage.graph_store import GraphStore
 from repomind.storage.repository_store import RepositoryStore
@@ -517,9 +538,36 @@ class RepoMindService:
         max_nodes: int = 250,
         snapshot_id: str | None = None,
     ) -> SerializedGraph:
-        """Return a bounded, relationship-filtered graph snapshot."""
+        """Return a bounded, relationship-filtered graph snapshot.
+
+        Prioritizes internal (module/symbol) nodes ordered by connectivity within
+        the active filter before external nodes so bounded snapshots do not get
+        filled with disconnected alphabetically sorted ``ext:*`` nodes.
+        """
         repo, snap, nx_graph = self._load_active_graph(repository_id, snapshot_id=snapshot_id)
-        selected_ids = sorted(nx_graph.nodes)[:max_nodes]
+        allowed_rels = {r.value for r in relationship_types} if relationship_types else None
+
+        if allowed_rels is not None or not include_unresolved:
+            degrees: dict[str, int] = {nid: 0 for nid in nx_graph.nodes}
+            for u, v, _key, data in nx_graph.edges(keys=True, data=True):
+                if allowed_rels is not None and data.get("relationship") not in allowed_rels:
+                    continue
+                if not include_unresolved and data.get("resolution") != ResolutionType.RESOLVED.value:
+                    continue
+                degrees[u] += 1
+                degrees[v] += 1
+        else:
+            degrees = {nid: int(nx_graph.degree(nid)) for nid in nx_graph.nodes}
+
+        ranked_ids = sorted(
+            nx_graph.nodes,
+            key=lambda nid: (
+                1 if nx_graph.nodes[nid].get("node_kind") == "external" else 0,
+                -degrees.get(nid, 0),
+                nid,
+            ),
+        )
+        selected_ids = ranked_ids[:max_nodes]
         return self.serializer.serialize_subgraph(
             nx_graph,
             node_ids=selected_ids,
@@ -717,7 +765,12 @@ class RepoMindService:
         start_line: int = 1,
         end_line: int | None = None,
     ) -> SourceSnippetResponse:
-        """Safely read read-only source lines from a repository file without path traversal."""
+        """Safely read read-only source lines from a repository file without path traversal or secret exposure."""
+        if self._is_sensitive_filename(file_path):
+            raise PathTraversalError(
+                f"Access to sensitive file '{file_path}' is blocked by RepoMind security policy.",
+                details={"repository_id": repository_id, "file_path": file_path},
+            )
         repo = self.get_repository(repository_id)
         root_resolved = Path(repo.root_path).resolve()
         candidate = (root_resolved / Path(file_path)).resolve()
@@ -1162,3 +1215,966 @@ class RepoMindService:
             latest_eval=eval_runs[0] if eval_runs else None,
             file_paths=file_paths,
         )
+
+    def list_snapshots(self, repository_id: str) -> list[SnapshotRecord]:
+        """List all persisted snapshots for a repository (newest first)."""
+        self.get_repository(repository_id)
+        snaps = GraphStore(self._repo_db(repository_id)).list_snapshots(repository_id)
+        return list(reversed(snaps))
+
+    def compare_snapshots(
+        self,
+        repository_id: str,
+        from_snapshot_id: str,
+        to_snapshot_id: str,
+    ) -> SnapshotDiffSummary:
+        """Compute structural node and edge differences between two persisted snapshots."""
+        self.get_repository(repository_id)
+        store = GraphStore(self._repo_db(repository_id))
+        from_snap, from_graph = store.load_resolved_graph(repository_id, snapshot_id=from_snapshot_id)
+        to_snap, to_graph = store.load_resolved_graph(repository_id, snapshot_id=to_snapshot_id)
+
+        from_nodes = {n.id: n for n in from_graph.nodes}
+        to_nodes = {n.id: n for n in to_graph.nodes}
+        added_nodes = sorted((n for nid, n in to_nodes.items() if nid not in from_nodes), key=lambda n: n.qualified_name)
+        removed_nodes = sorted((n for nid, n in from_nodes.items() if nid not in to_nodes), key=lambda n: n.qualified_name)
+        modified_nodes: list[GraphNode] = []
+        for nid in sorted(set(from_nodes.keys()) & set(to_nodes.keys())):
+            a, b = from_nodes[nid], to_nodes[nid]
+            if (a.qualified_name, a.signature, a.start_line, a.end_line, a.file_path) != (
+                b.qualified_name,
+                b.signature,
+                b.start_line,
+                b.end_line,
+                b.file_path,
+            ):
+                modified_nodes.append(b)
+
+        def _edge_sig(e: GraphEdge) -> tuple[str, str, str, str]:
+            return (e.source_id, e.target_id, e.relationship.value, e.resolution.value)
+
+        from_edge_map = {_edge_sig(e): e for e in from_graph.edges}
+        to_edge_map = {_edge_sig(e): e for e in to_graph.edges}
+        added_edges = [e for sig, e in to_edge_map.items() if sig not in from_edge_map]
+        removed_edges = [e for sig, e in from_edge_map.items() if sig not in to_edge_map]
+
+        return SnapshotDiffSummary(
+            repository_id=repository_id,
+            from_snapshot=from_snap,
+            to_snapshot=to_snap,
+            added_nodes=added_nodes[:200],
+            removed_nodes=removed_nodes[:200],
+            modified_nodes=modified_nodes[:200],
+            added_edges=added_edges[:300],
+            removed_edges=removed_edges[:300],
+            from_node_count=len(from_graph.nodes),
+            to_node_count=len(to_graph.nodes),
+            from_edge_count=len(from_graph.edges),
+            to_edge_count=len(to_graph.edges),
+        )
+
+    def get_activity_events(self, repository_id: str, *, limit: int = 30) -> list[ActivityEventItem]:
+        """Aggregate real chronological events strictly from persisted SQLite tables."""
+        repo = self.get_repository(repository_id)
+        db = self._repo_db(repository_id)
+        events: list[ActivityEventItem] = [
+            ActivityEventItem(
+                id=f"import-{repo.id}",
+                event_type="import",
+                title=f"Repository imported: {repo.name}",
+                description=f"Registered from {repo.root_path}",
+                status="healthy",
+                timestamp=repo.created_at,
+                target_view="overview",
+            )
+        ]
+
+        with db.connect() as conn:
+            snap_rows = conn.execute(
+                """
+                SELECT id, commit_sha, graph_version, status, created_at
+                FROM snapshots
+                WHERE repository_id = ?
+                ORDER BY created_at DESC
+                LIMIT ?
+                """,
+                (repository_id, limit),
+            ).fetchall()
+            for r in snap_rows:
+                sha_note = f" (commit {r['commit_sha'][:7]})" if r["commit_sha"] else ""
+                st = r["status"]
+                events.append(
+                    ActivityEventItem(
+                        id=f"snap-{r['id']}",
+                        event_type="snapshot",
+                        title=f"Snapshot v{r['graph_version']} created",
+                        description=f"Snapshot {r['id']}{sha_note} — status {st}",
+                        status="healthy" if st == "READY" else "failed" if st == "FAILED" else "running" if st == "INDEXING" else "warning",
+                        timestamp=datetime.fromisoformat(r["created_at"]),
+                        target_view="architecture",
+                        snapshot_id=r["id"],
+                    )
+                )
+
+            job_rows = conn.execute(
+                """
+                SELECT id, snapshot_id, status, error_message, started_at, finished_at
+                FROM index_jobs
+                WHERE repository_id = ?
+                ORDER BY started_at DESC
+                LIMIT ?
+                """,
+                (repository_id, limit),
+            ).fetchall()
+            for r in job_rows:
+                st = r["status"]
+                ts = r["finished_at"] or r["started_at"]
+                desc = r["error_message"] if r["error_message"] else f"Indexing job {r['id']} ({st})"
+                events.append(
+                    ActivityEventItem(
+                        id=f"job-{r['id']}",
+                        event_type="index_job",
+                        title=f"Analysis {st.lower()}",
+                        description=desc,
+                        status="healthy" if st == "READY" else "failed" if st == "FAILED" else "running" if st == "INDEXING" else "warning",
+                        timestamp=datetime.fromisoformat(ts),
+                        target_view="overview",
+                        snapshot_id=r["snapshot_id"],
+                    )
+                )
+
+            chg_rows = conn.execute(
+                """
+                SELECT id, snapshot_id, change_type, file_path, summary, detected_at
+                FROM change_events
+                WHERE repository_id = ?
+                ORDER BY detected_at DESC
+                LIMIT ?
+                """,
+                (repository_id, limit),
+            ).fetchall()
+            for r in chg_rows:
+                events.append(
+                    ActivityEventItem(
+                        id=f"chg-{r['id']}",
+                        event_type="change",
+                        title=f"File {r['change_type'].lower()}: {r['file_path']}",
+                        description=r["summary"] or "Detected modification",
+                        status="warning" if r["change_type"] == "DELETED" else "info",
+                        timestamp=datetime.fromisoformat(r["detected_at"]),
+                        target_view="changes",
+                        snapshot_id=r["snapshot_id"],
+                        file_path=r["file_path"],
+                    )
+                )
+
+            eval_rows = conn.execute(
+                """
+                SELECT id, snapshot_id, created_at
+                FROM evaluation_runs
+                WHERE repository_id = ?
+                ORDER BY created_at DESC
+                LIMIT ?
+                """,
+                (repository_id, limit),
+            ).fetchall()
+            for r in eval_rows:
+                events.append(
+                    ActivityEventItem(
+                        id=f"eval-{r['id']}",
+                        event_type="evaluation",
+                        title=f"RAG evaluation executed ({r['id']})",
+                        description=f"Evaluated against snapshot {r['snapshot_id'] or 'unknown'}",
+                        status="healthy",
+                        timestamp=datetime.fromisoformat(r["created_at"]),
+                        target_view="evaluation",
+                        snapshot_id=r["snapshot_id"],
+                    )
+                )
+
+        events.sort(key=lambda e: e.timestamp, reverse=True)
+        return events[:limit]
+
+    @staticmethod
+    def _is_sensitive_filename(relative_path: str) -> bool:
+        lower = relative_path.lower().replace("\\", "/")
+        name = PurePosixPath(lower).name
+        if name == ".env" or name.startswith(".env."):
+            return True
+        if name.endswith((".pem", ".key", ".p12", ".pfx", ".jks", ".kdbx")):
+            return True
+        if name in {"id_rsa", "id_ed25519", "id_ecdsa", "credentials.json", "secrets.yaml", "secrets.yml"}:
+            return True
+        return False
+
+    def text_search_repository(
+        self,
+        repository_id: str,
+        query: str,
+        *,
+        language: str | None = None,
+        directory: str | None = None,
+        extension: str | None = None,
+        limit: int = 80,
+    ) -> TextSearchResponse:
+        """Exact case-insensitive substring search across safe, non-binary repository files."""
+        repo = self.get_repository(repository_id)
+        needle = query.strip()
+        if not needle:
+            return TextSearchResponse(
+                repository_id=repository_id,
+                snapshot_id=repo.active_snapshot_id,
+                query=query,
+                total_matches=0,
+                truncated=False,
+                matches=[],
+            )
+
+        needle_lower = needle.lower()
+        dir_prefix = (directory or "").strip().replace("\\", "/").strip("/")
+        ext_filter = (extension or "").strip().lower()
+        if ext_filter and not ext_filter.startswith("."):
+            ext_filter = f".{ext_filter}"
+        lang_filter = (language or "").strip().lower()
+
+        db = self._repo_db(repository_id)
+        files = RepositoryStore(db).get_file_inventory(repository_id)
+        root_resolved = Path(repo.root_path).resolve()
+
+        # Optional line-range map to annotate matching lines with containing symbol
+        symbol_spans_by_file: dict[str, list[tuple[int, int, str, str]]] = {}
+        if repo.active_snapshot_id:
+            with db.connect() as conn:
+                sym_rows = conn.execute(
+                    """
+                    SELECT id, qualified_name, file_path, start_line, end_line
+                    FROM graph_nodes
+                    WHERE snapshot_id = ? AND node_kind = 'symbol' AND file_path IS NOT NULL
+                    ORDER BY (COALESCE(end_line, start_line) - start_line) ASC
+                    """,
+                    (repo.active_snapshot_id,),
+                ).fetchall()
+                for row in sym_rows:
+                    fp = row["file_path"]
+                    s_ln = int(row["start_line"] or 1)
+                    e_ln = int(row["end_line"] or s_ln)
+                    symbol_spans_by_file.setdefault(fp, []).append(
+                        (s_ln, e_ln, row["id"], row["qualified_name"])
+                    )
+
+        matches: list[TextSearchMatch] = []
+        truncated = False
+        max_file_bytes = 1_048_576  # 1 MiB safety cap per file
+
+        for rec in files:
+            rel_path = rec.path.replace("\\", "/")
+            if self._is_sensitive_filename(rel_path):
+                continue
+            if lang_filter and rec.language.lower() != lang_filter:
+                continue
+            if dir_prefix and not (rel_path == dir_prefix or rel_path.startswith(f"{dir_prefix}/")):
+                continue
+            if ext_filter and not rel_path.lower().endswith(ext_filter):
+                continue
+            if rec.size > max_file_bytes:
+                continue
+
+            candidate = (root_resolved / Path(rel_path)).resolve()
+            if not candidate.is_relative_to(root_resolved) or not candidate.is_file():
+                continue
+
+            try:
+                raw = candidate.read_bytes()
+            except OSError:
+                continue
+            if b"\x00" in raw[:4096]:
+                continue
+
+            text = raw.decode("utf-8-sig", errors="replace")
+            if needle_lower not in text.lower():
+                continue
+
+            spans = symbol_spans_by_file.get(rel_path, [])
+            for line_no, line in enumerate(text.splitlines(), start=1):
+                col = line.lower().find(needle_lower)
+                if col == -1:
+                    continue
+                sym_id: str | None = None
+                sym_name: str | None = None
+                for s_ln, e_ln, sid, sname in spans:
+                    if s_ln <= line_no <= e_ln:
+                        sym_id = sid
+                        sym_name = sname
+                        break
+                matches.append(
+                    TextSearchMatch(
+                        file_path=rel_path,
+                        language=rec.language,
+                        line_number=line_no,
+                        line_text=line[:320],
+                        match_start=col,
+                        match_end=col + len(needle),
+                        symbol_id=sym_id,
+                        symbol_name=sym_name,
+                    )
+                )
+                if len(matches) >= limit:
+                    truncated = True
+                    break
+            if truncated:
+                break
+
+        return TextSearchResponse(
+            repository_id=repository_id,
+            snapshot_id=repo.active_snapshot_id,
+            query=needle,
+            total_matches=len(matches),
+            truncated=truncated,
+            matches=matches,
+        )
+
+    def get_snapshot_source_diff(
+        self,
+        repository_id: str,
+        from_snapshot_id: str,
+        to_snapshot_id: str,
+        file_path: str,
+        *,
+        symbol_id: str | None = None,
+    ) -> SnapshotSourceDiffResponse:
+        """Compute a read-only diff of persisted code_chunks between two snapshots."""
+        self.get_repository(repository_id)
+        norm_path = file_path.replace("\\", "/")
+        db = self._repo_db(repository_id)
+        store = GraphStore(db)
+        from_snap, _ = store.load_resolved_graph(repository_id, snapshot_id=from_snapshot_id)
+        to_snap, _ = store.load_resolved_graph(repository_id, snapshot_id=to_snapshot_id)
+
+        def _load_chunks(snap_id: str) -> dict[str, tuple[str, str, int]]:
+            with db.connect() as conn:
+                if symbol_id:
+                    rows = conn.execute(
+                        """
+                        SELECT symbol_id, qualified_name, start_line, content
+                        FROM code_chunks
+                        WHERE snapshot_id = ? AND symbol_id = ?
+                        ORDER BY start_line ASC
+                        """,
+                        (snap_id, symbol_id),
+                    ).fetchall()
+                else:
+                    rows = conn.execute(
+                        """
+                        SELECT symbol_id, qualified_name, start_line, content
+                        FROM code_chunks
+                        WHERE snapshot_id = ? AND file_path = ?
+                        ORDER BY start_line ASC
+                        """,
+                        (snap_id, norm_path),
+                    ).fetchall()
+            out: dict[str, tuple[str, str, int]] = {}
+            for r in rows:
+                key = r["symbol_id"] or f"{r['qualified_name']}:{r['start_line']}"
+                out[key] = (r["qualified_name"], r["content"] or "", int(r["start_line"] or 1))
+            return out
+
+        base_chunks = _load_chunks(from_snapshot_id)
+        tgt_chunks = _load_chunks(to_snapshot_id)
+
+        def _join_chunks(chunks: dict[str, tuple[str, str, int]]) -> str:
+            ordered = sorted(chunks.values(), key=lambda item: (item[2], item[0]))
+            return "\n\n".join(item[1] for item in ordered)
+
+        baseline_source = _join_chunks(base_chunks)
+        target_source = _join_chunks(tgt_chunks)
+
+        changed_symbols: list[str] = []
+        for key in sorted(set(base_chunks.keys()) | set(tgt_chunks.keys())):
+            b_item = base_chunks.get(key)
+            t_item = tgt_chunks.get(key)
+            if b_item is None and t_item is not None:
+                changed_symbols.append(f"+ {t_item[0]}")
+            elif t_item is None and b_item is not None:
+                changed_symbols.append(f"- {b_item[0]}")
+            elif b_item is not None and t_item is not None and b_item[1] != t_item[1]:
+                changed_symbols.append(f"~ {t_item[0]}")
+
+        diff_lines = list(
+            difflib.unified_diff(
+                baseline_source.splitlines(),
+                target_source.splitlines(),
+                fromfile=f"{norm_path} ({from_snap.id[:12]} v{from_snap.graph_version})",
+                tofile=f"{norm_path} ({to_snap.id[:12]} v{to_snap.graph_version})",
+                lineterm="",
+            )
+        )
+        added_lines = sum(1 for ln in diff_lines if ln.startswith("+") and not ln.startswith("+++"))
+        removed_lines = sum(1 for ln in diff_lines if ln.startswith("-") and not ln.startswith("---"))
+
+        symbol_name: str | None = None
+        if symbol_id:
+            if symbol_id in tgt_chunks:
+                symbol_name = tgt_chunks[symbol_id][0]
+            elif symbol_id in base_chunks:
+                symbol_name = base_chunks[symbol_id][0]
+
+        return SnapshotSourceDiffResponse(
+            repository_id=repository_id,
+            from_snapshot=from_snap,
+            to_snapshot=to_snap,
+            file_path=norm_path,
+            symbol_id=symbol_id,
+            symbol_name=symbol_name,
+            baseline_available=bool(base_chunks),
+            target_available=bool(tgt_chunks),
+            baseline_source=baseline_source,
+            target_source=target_source,
+            unified_diff="\n".join(diff_lines),
+            added_lines=added_lines,
+            removed_lines=removed_lines,
+            changed_symbols=changed_symbols,
+        )
+
+    # === PHASE 5: CONVERSATION PERSISTENCE & ADVANCED GRAPH RAG CHAT ===
+
+    def _conv_store(self, repository_id: str) -> ConversationStore:
+        self.get_repository(repository_id)
+        return ConversationStore(self._repo_db(repository_id))
+
+    def create_conversation(
+        self,
+        repository_id: str,
+        *,
+        title: str = "New conversation",
+    ) -> AssistantConversationRecord:
+        repo = self.get_repository(repository_id)
+        return self._conv_store(repository_id).create_conversation(
+            repository_id,
+            title=title,
+            snapshot_id=repo.active_snapshot_id,
+        )
+
+    def list_conversations(
+        self,
+        repository_id: str,
+        *,
+        query: str | None = None,
+        limit: int = 50,
+    ) -> list[AssistantConversationRecord]:
+        return self._conv_store(repository_id).list_conversations(
+            repository_id,
+            query=query,
+            limit=limit,
+        )
+
+    def get_conversation_detail(
+        self,
+        repository_id: str,
+        conversation_id: str,
+    ) -> tuple[AssistantConversationRecord, list[AssistantMessageRecord]] | None:
+        store = self._conv_store(repository_id)
+        conv = store.get_conversation(repository_id, conversation_id)
+        if conv is None:
+            return None
+        return conv, store.list_messages(repository_id, conversation_id)
+
+    def rename_conversation(
+        self,
+        repository_id: str,
+        conversation_id: str,
+        title: str,
+    ) -> AssistantConversationRecord | None:
+        return self._conv_store(repository_id).rename_conversation(
+            repository_id,
+            conversation_id,
+            title,
+        )
+
+    def delete_conversation(self, repository_id: str, conversation_id: str) -> bool:
+        return self._conv_store(repository_id).delete_conversation(
+            repository_id,
+            conversation_id,
+        )
+
+    def _assemble_phase5_retrieval(
+        self,
+        repository_id: str,
+        question: str,
+        *,
+        workflow: str | None = None,
+        context: WorkspaceContext | None = None,
+        token_budget: int = 4_000,
+    ) -> dict[str, object]:
+        t0 = time.perf_counter()
+        repo, snap, nx_graph = self._load_active_graph(repository_id)
+        db = self._repo_db(repository_id)
+        classified = classify_query(question, workflow_override=workflow)
+
+        search_query = question
+        if context:
+            hints = [h for h in (context.symbol_name, context.file_path, context.edge_summary) if h]
+            if hints:
+                search_query = f"{' '.join(hints)} {question}"
+
+        search_store = SearchStore(db)
+        retriever = CodeRetriever(search_store, db)
+        builder = ContextBuilder(retriever, self.ranker, self.impact_analyzer, db)
+        candidates = retriever.retrieve(search_query, snapshot_id=snap.id, graph=nx_graph, limit=14)
+        ranked = self.ranker.rank(candidates, graph=nx_graph, query=search_query, limit=10)
+        evidence_pack = builder.build_context(
+            search_query,
+            snapshot_id=snap.id,
+            graph=nx_graph,
+            index_status=repo.index_status,
+            token_budget=token_budget,
+            max_depth=2,
+            precomputed_ranked=ranked,
+        )
+
+        file_records = RepositoryStore(db).get_file_inventory(repository_id)
+        indexed_paths = {f.path.replace("\\", "/") for f in file_records}
+
+        raw_citations: list[ValidatedCitation] = []
+        if context and context.file_path:
+            raw_citations.append(
+                ValidatedCitation(
+                    file_path=context.file_path,
+                    start_line=context.start_line or 1,
+                    end_line=context.end_line or context.start_line or 1,
+                    symbol_id=context.symbol_id,
+                    symbol_name=context.symbol_name,
+                    evidence_type="SYMBOL" if context.symbol_id else "SOURCE",
+                    retrieval_source="workspace",
+                    snapshot_id=snap.id,
+                )
+            )
+        for root in evidence_pack.root_symbols:
+            if root.file_path:
+                raw_citations.append(
+                    ValidatedCitation(
+                        file_path=root.file_path,
+                        start_line=root.start_line or 1,
+                        end_line=root.end_line or root.start_line or 1,
+                        symbol_id=root.symbol_id,
+                        symbol_name=root.qualified_name,
+                        evidence_type="SYMBOL",
+                        retrieval_source="symbol",
+                        snapshot_id=snap.id,
+                    )
+                )
+        for ev in evidence_pack.source_evidence[:14]:
+            if ev.file_path:
+                raw_citations.append(
+                    ValidatedCitation(
+                        file_path=ev.file_path,
+                        start_line=ev.line or 1,
+                        end_line=ev.line or 1,
+                        symbol_name=f"{ev.source_qualified_name} -> {ev.target_qualified_name}",
+                        evidence_type="GRAPH_RELATIONSHIP",
+                        retrieval_source="graph",
+                        snapshot_id=snap.id,
+                    )
+                )
+
+        security_leads: list[dict[str, str | int]] = []
+        if classified.workflow == "security_investigation":
+            leads, sec_cites = scan_security_leads(
+                repo_root=Path(repo.root_path),
+                indexed_files=sorted(indexed_paths),
+                snapshot_id=snap.id,
+                limit=16,
+            )
+            security_leads = leads
+            raw_citations.extend(sec_cites)
+
+        snap_diff_summary: str | None = None
+        if classified.workflow == "snapshot_comparison":
+            snaps = self.list_snapshots(repository_id)
+            if len(snaps) >= 2:
+                diff = self.compare_snapshots(repository_id, snaps[1].id, snaps[0].id)
+                snap_diff_summary = (
+                    f"Compared v{diff.from_snapshot.graph_version} ({diff.from_snapshot.id[:10]}) -> "
+                    f"v{diff.to_snapshot.graph_version} ({diff.to_snapshot.id[:10]}): "
+                    f"added_nodes={len(diff.added_nodes)}, removed_nodes={len(diff.removed_nodes)}, "
+                    f"modified_nodes={len(diff.modified_nodes)}, added_edges={len(diff.added_edges)}, "
+                    f"removed_edges={len(diff.removed_edges)}."
+                )
+                for n in (diff.added_nodes + diff.modified_nodes)[:8]:
+                    if n.file_path:
+                        raw_citations.append(
+                            ValidatedCitation(
+                                file_path=n.file_path,
+                                start_line=n.start_line or 1,
+                                end_line=n.end_line or n.start_line or 1,
+                                symbol_id=n.id,
+                                symbol_name=n.qualified_name,
+                                evidence_type="SNAPSHOT_DIFF",
+                                retrieval_source="snapshot_diff",
+                                snapshot_id=snap.id,
+                            )
+                        )
+            else:
+                snap_diff_summary = f"Only {len(snaps)} snapshot exists for this repository; two snapshots are required for comparison."
+
+        validated = validate_citations(
+            raw_citations,
+            repo_root=Path(repo.root_path),
+            indexed_paths=indexed_paths,
+            snapshot_id=snap.id,
+        )
+        retrieval_ms = (time.perf_counter() - t0) * 1000.0
+        return {
+            "repo": repo,
+            "snap": snap,
+            "classified": classified,
+            "evidence_pack": evidence_pack,
+            "citations": validated,
+            "security_leads": security_leads,
+            "snap_diff_summary": snap_diff_summary,
+            "retrieval_ms": round(retrieval_ms, 2),
+        }
+
+    def retrieve_assistant_evidence(
+        self,
+        request: AssistantChatRequest,
+    ) -> AssistantRetrieveResponse:
+        bundle = self._assemble_phase5_retrieval(
+            request.repository_id,
+            request.question,
+            workflow=request.workflow,
+            context=request.context,
+            token_budget=request.token_budget,
+        )
+        classified = bundle["classified"]
+        return AssistantRetrieveResponse(
+            repository_id=request.repository_id,
+            snapshot_id=bundle["snap"].id,  # type: ignore[union-attr]
+            intent=classified.intent.value,  # type: ignore[union-attr]
+            workflow=classified.workflow,  # type: ignore[union-attr]
+            matched_rule=classified.matched_rule,  # type: ignore[union-attr]
+            entities=classified.entities.model_dump(),  # type: ignore[union-attr]
+            citations=bundle["citations"],  # type: ignore[arg-type]
+            evidence_pack=bundle["evidence_pack"],  # type: ignore[arg-type]
+            retrieval_ms=bundle["retrieval_ms"],  # type: ignore[arg-type]
+        )
+
+    def chat_assistant(self, request: AssistantChatRequest) -> AssistantChatResponse:
+        store = self._conv_store(request.repository_id)
+        bundle = self._assemble_phase5_retrieval(
+            request.repository_id,
+            request.question,
+            workflow=request.workflow,
+            context=request.context,
+            token_budget=request.token_budget,
+        )
+        repo = bundle["repo"]
+        snap = bundle["snap"]
+        classified = bundle["classified"]
+        evidence_pack = bundle["evidence_pack"]
+        citations: list[ValidatedCitation] = bundle["citations"]  # type: ignore[assignment]
+        security_leads: list[dict[str, str | int]] = bundle["security_leads"]  # type: ignore[assignment]
+        snap_diff_summary: str | None = bundle["snap_diff_summary"]  # type: ignore[assignment]
+        retrieval_ms: float = bundle["retrieval_ms"]  # type: ignore[assignment]
+
+        conv = (
+            store.get_conversation(request.repository_id, request.conversation_id)
+            if request.conversation_id
+            else None
+        )
+        if conv is None:
+            conv = store.create_conversation(
+                request.repository_id,
+                title=request.question[:64],
+                snapshot_id=snap.id,  # type: ignore[union-attr]
+            )
+
+        prior_messages = store.list_messages(request.repository_id, conv.id)[-6:]
+        user_msg = store.append_message(
+            conversation_id=conv.id,
+            repository_id=request.repository_id,
+            snapshot_id=snap.id,  # type: ignore[union-attr]
+            role="user",
+            content=request.question,
+            intent=classified.intent.value,  # type: ignore[union-attr]
+            workflow=classified.workflow,  # type: ignore[union-attr]
+        )
+
+        # Build bounded, fenced prompt
+        history_lines = "\n".join(f"{m.role}: {m.content[:400]}" for m in prior_messages)
+        ctx_line = ""
+        if request.context:
+            parts = []
+            if request.context.file_path:
+                rng = f":{request.context.start_line}-{request.context.end_line}" if request.context.start_line else ""
+                parts.append(f"file={request.context.file_path}{rng}")
+            if request.context.symbol_name:
+                parts.append(f"symbol={request.context.symbol_name}")
+            if request.context.edge_summary:
+                parts.append(f"edge={request.context.edge_summary}")
+            ctx_line = ", ".join(parts)
+
+        extra_evidence = ""
+        if security_leads:
+            extra_evidence += "\n## Static Security Investigation Leads\n<UNTRUSTED_REPOSITORY_DATA>\n"
+            for lead in security_leads[:12]:
+                extra_evidence += (
+                    f"- [{lead['category']}] {lead['file_path']}:{lead['line']} — "
+                    f"{sanitize_untrusted_text(str(lead['snippet']))} ({lead['note']})\n"
+                )
+            extra_evidence += "</UNTRUSTED_REPOSITORY_DATA>\n"
+        if snap_diff_summary:
+            extra_evidence += f"\n## Snapshot Comparison Summary\n{snap_diff_summary}\n"
+
+        evidence_text = sanitize_untrusted_text(GeminiClient.format_prompt(evidence_pack))  # type: ignore[arg-type]
+        prompt = (
+            f"Repository: {repo.name} (snapshot={snap.id})\n"  # type: ignore[union-attr]
+            f"Classified Intent: {classified.intent.value} | Workflow: {classified.workflow}\n"  # type: ignore[union-attr]
+            f"Active Workspace Context: {ctx_line or '(none)'}\n"
+            f"Recent Conversation:\n{history_lines or '(none)'}\n\n"
+            f"Workflow Formatting Guidance:\n{workflow_format_instructions(classified.workflow)}\n\n"  # type: ignore[union-attr]
+            f"User Question: {request.question}\n\n"
+            f"Graph RAG Evidence Context:\n<UNTRUSTED_REPOSITORY_DATA>\n{evidence_text}\n</UNTRUSTED_REPOSITORY_DATA>\n"
+            f"{extra_evidence}"
+        )
+
+        t_gen = time.perf_counter()
+        mode = "local"
+        used_model: str | None = None
+        answer: str | None = None
+        err_msg: str | None = None
+        prompt_tokens = 0
+
+        if request.use_gemini and self.gemini.is_configured:
+            gem = self.gemini.generate_from_prompt(prompt, snapshot_id=snap.id)  # type: ignore[union-attr]
+            prompt_tokens = gem.prompt_tokens_estimated
+            if gem.answer:
+                mode = "gemini"
+                used_model = gem.model
+                answer = gem.answer
+            else:
+                err_msg = gem.error
+
+        if answer is None:
+            # Honest deterministic local synthesis grounded strictly in retrieved evidence
+            lines = [
+                f"### {classified.workflow.replace('_', ' ').title()} — `{repo.name}`",  # type: ignore[union-attr]
+                f"*Intent:* `{classified.intent.value}` · *Snapshot:* `{snap.id}` · *Mode:* local deterministic synthesis",  # type: ignore[union-attr]
+            ]
+            if err_msg:
+                lines.append(f"\n> Gemini fallback notice: {err_msg}")
+            if snap_diff_summary:
+                lines.append(f"\n**Snapshot Comparison:**\n{snap_diff_summary}")
+            if security_leads:
+                lines.append(f"\n**Static Investigation Leads ({len(security_leads)}):** *(verify manually — not confirmed vulnerabilities)*")
+                for lead in security_leads[:10]:
+                    lines.append(f"- `{lead['category']}` at `{lead['file_path']}:{lead['line']}` — {lead['note']}")
+            if evidence_pack and evidence_pack.root_symbols:  # type: ignore[union-attr]
+                lines.append("\n**Verified Source Symbols:**")
+                for s in evidence_pack.root_symbols:  # type: ignore[union-attr]
+                    lines.append(f"- `{s.qualified_name}` (`{s.file_path}:{s.start_line}-{s.end_line}`)")
+                if evidence_pack.direct_dependencies:  # type: ignore[union-attr]
+                    deps = ", ".join(
+                        f"`{d.name}` ({d.direction})" for d in evidence_pack.direct_dependencies[:8]  # type: ignore[union-attr]
+                    )
+                    lines.append(f"- Direct static connections: {deps}")
+            else:
+                lines.append("\nNo matching AST symbol chunks were found for this query in the active snapshot.")
+            verified_cnt = sum(1 for c in citations if c.verified)
+            lines.append(f"\n**Verified Citations:** {verified_cnt} source location(s) validated against indexed files.")
+            answer = "\n".join(lines)
+
+        generation_ms = round((time.perf_counter() - t_gen) * 1000.0, 2)
+        asst_msg = store.append_message(
+            conversation_id=conv.id,
+            repository_id=request.repository_id,
+            snapshot_id=snap.id,  # type: ignore[union-attr]
+            role="assistant",
+            content=answer,
+            intent=classified.intent.value,  # type: ignore[union-attr]
+            workflow=classified.workflow,  # type: ignore[union-attr]
+            mode=mode,
+            model=used_model,
+            prompt_tokens=prompt_tokens,
+            citations=citations,
+        )
+
+        return AssistantChatResponse(
+            conversation_id=conv.id,
+            user_message=user_msg,
+            assistant_message=asst_msg,
+            intent=classified.intent.value,  # type: ignore[union-attr]
+            workflow=classified.workflow,  # type: ignore[union-attr]
+            mode=mode,
+            model=used_model,
+            answer=answer,
+            citations=citations,
+            evidence_pack=evidence_pack,  # type: ignore[arg-type]
+            suggested_followups=followups_for_workflow(classified.workflow),  # type: ignore[union-attr]
+            retrieval_ms=retrieval_ms,
+            generation_ms=generation_ms,
+            token_usage_estimated=prompt_tokens or (evidence_pack.estimated_tokens if evidence_pack else 0),  # type: ignore[union-attr]
+            error=err_msg,
+        )
+
+    # === PHASE 6: CHANGE IMPACT & ENGINEERING INTELLIGENCE ===
+
+    def run_phase6_impact_analysis(
+        self,
+        *,
+        repository_id: str,
+        input_mode: str = "selection",
+        base_snapshot_id: str | None = None,
+        target_snapshot_id: str | None = None,
+        file_paths: Sequence[str] = (),
+        symbol_ids: Sequence[str] = (),
+        description: str | None = None,
+        direction: TraversalDirection = "incoming",
+        max_depth: int = 3,
+        relationship_types: Sequence[RelationshipType] | None = None,
+        max_nodes: int = 200,
+        include_ai_explanation: bool = False,
+        persist: bool = True,
+    ) -> dict[str, object]:
+        from repomind.impact.engine import analyze_change_impact
+        from repomind.storage.impact_store import ImpactStore
+
+        repo, snap, nx_graph = self._load_active_graph(repository_id, snapshot_id=target_snapshot_id)
+        db = self._repo_db(repository_id)
+        indexed_paths = {f.path.replace("\\", "/") for f in RepositoryStore(db).get_file_inventory(repository_id)}
+
+        seed_ids: list[str] = []
+        changed_files: list[str] = [p.replace("\\", "/") for p in file_paths if p]
+        changed_symbols: list[str] = []
+        proposed_change = False
+        snap_diff_summary: dict[str, object] | None = None
+        used_base_snap: str | None = base_snapshot_id
+
+        if input_mode == "snapshot":
+            snaps = self.list_snapshots(repository_id)
+            if not target_snapshot_id and snaps:
+                target_snapshot_id = snaps[0].id
+            if not used_base_snap and len(snaps) >= 2:
+                used_base_snap = snaps[1].id
+            elif not used_base_snap and snaps:
+                used_base_snap = snaps[0].id
+            if used_base_snap and target_snapshot_id:
+                diff = self.compare_snapshots(repository_id, used_base_snap, target_snapshot_id)
+                snap_diff_summary = {
+                    "added_nodes": len(diff.added_nodes),
+                    "removed_nodes": len(diff.removed_nodes),
+                    "modified_nodes": len(diff.modified_nodes),
+                    "added_edges": len(diff.added_edges),
+                    "removed_edges": len(diff.removed_edges),
+                }
+                for n in (diff.modified_nodes + diff.added_nodes)[:60]:
+                    if nx_graph.has_node(n.id):
+                        seed_ids.append(n.id)
+                    changed_symbols.append(n.qualified_name)
+                    if n.file_path:
+                        changed_files.append(n.file_path)
+
+        elif input_mode == "git_diff":
+            git_changes = self.git_diff.get_changed_files(Path(repo.root_path))
+            for gc in git_changes:
+                changed_files.append(gc.path.replace("\\", "/"))
+            cf_set = set(changed_files)
+            for nid, attrs in nx_graph.nodes(data=True):
+                fp = (attrs.get("file_path") or "").replace("\\", "/")
+                if fp and fp in cf_set:
+                    seed_ids.append(nid)
+                    if attrs.get("node_kind") == "symbol":
+                        changed_symbols.append(attrs.get("qualified_name", nid))
+
+        elif input_mode == "description":
+            proposed_change = True
+            q = (description or "").strip()
+            if q:
+                retriever = CodeRetriever(SearchStore(db), db)
+                cands = retriever.retrieve(q, snapshot_id=snap.id, graph=nx_graph, limit=8)
+                ranked = self.ranker.rank(cands, graph=nx_graph, query=q, limit=6)
+                for r in ranked:
+                    if nx_graph.has_node(r.symbol_id):
+                        seed_ids.append(r.symbol_id)
+                    changed_symbols.append(r.qualified_name)
+                    if r.file_path:
+                        changed_files.append(r.file_path)
+
+        else:  # selection
+            for sid in symbol_ids:
+                if nx_graph.has_node(sid):
+                    seed_ids.append(sid)
+                    changed_symbols.append(nx_graph.nodes[sid].get("qualified_name", sid))
+                    fp = nx_graph.nodes[sid].get("file_path")
+                    if fp:
+                        changed_files.append(fp)
+            if changed_files:
+                cf_set = set(changed_files)
+                for nid, attrs in nx_graph.nodes(data=True):
+                    fp = (attrs.get("file_path") or "").replace("\\", "/")
+                    if fp and fp in cf_set and nid not in seed_ids:
+                        seed_ids.append(nid)
+                        if attrs.get("node_kind") == "symbol":
+                            changed_symbols.append(attrs.get("qualified_name", nid))
+
+        # Cycle node IDs for risk assessment
+        cycle_node_ids: set[str] = set()
+        try:
+            for cyc in self.get_circular_dependencies(repository_id):
+                for cname in cyc.nodes:
+                    for nid, attrs in nx_graph.nodes(data=True):
+                        if attrs.get("qualified_name") == cname or nid == cname:
+                            cycle_node_ids.add(nid)
+        except Exception:
+            pass
+
+        report = analyze_change_impact(
+            repository_id=repository_id,
+            repo_root=Path(repo.root_path),
+            snapshot_id=snap.id,
+            base_snapshot_id=used_base_snap,
+            input_mode=input_mode,
+            graph=nx_graph,
+            seed_node_ids=seed_ids,
+            changed_files=list(dict.fromkeys(changed_files)),
+            changed_symbols=list(dict.fromkeys(changed_symbols))[:80],
+            indexed_paths=indexed_paths,
+            cycle_node_ids=cycle_node_ids,
+            direction=direction,
+            max_depth=max_depth,
+            relationship_types=relationship_types,
+            max_nodes=max_nodes,
+            proposed_change=proposed_change,
+            change_description=description,
+            snapshot_diff_summary=snap_diff_summary,
+        )
+
+        if include_ai_explanation and self.gemini.is_configured:
+            prompt = (
+                f"Explain this static change impact report for `{repo.name}`.\n"
+                f"Mode: {input_mode} | Proposed: {proposed_change}\n"
+                f"Risk: {report['risk']['level']} ({report['risk']['score']}/100) — {report['risk']['reasons']}\n"
+                f"Changed symbols (sample): {report['changed_symbols'][:12]}\n"
+                f"Direct impact count: {len(report['direct_impact'])}\n"
+                f"Indirect impact count: {len(report['indirect_impact'])}\n"
+                f"Affected files (sample): {report['affected_files'][:16]}\n"
+                f"Direct tests: {[t['qualified_name'] for t in report['tests']['direct'][:8]]}\n"
+                f"API impact count: {len(report['api_impact'])} | DB impact count: {len(report['database_impact'])}\n"
+                "Provide sections: **Impact Summary**, **Affected Components**, **Potential Regression Areas**, "
+                "**Recommended Validation**, and **Unknowns / Limitations**. Do not invent dependencies or tests."
+            )
+            gem = self.gemini.generate_from_prompt(prompt, snapshot_id=snap.id)
+            report["ai_explanation"] = gem.answer or f"AI fallback notice: {gem.error}"
+
+        if persist:
+            ImpactStore(db).save(report)
+        return report
+
+    def list_impact_analyses(self, repository_id: str, *, limit: int = 30) -> list[dict[str, object]]:
+        from repomind.storage.impact_store import ImpactStore
+        self.get_repository(repository_id)
+        return ImpactStore(self._repo_db(repository_id)).list_by_repo(repository_id, limit=limit)
+
+    def get_impact_analysis_report(self, repository_id: str, analysis_id: str) -> dict[str, object] | None:
+        from repomind.storage.impact_store import ImpactStore
+        self.get_repository(repository_id)
+        return ImpactStore(self._repo_db(repository_id)).get(repository_id, analysis_id)

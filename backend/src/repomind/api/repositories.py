@@ -7,15 +7,20 @@ from fastapi import APIRouter, BackgroundTasks, Depends, Query, status
 from repomind.api.deps import get_service
 
 from repomind.contracts import (
+    ActivityEventItem,
     IndexJobRecord,
     IndexStatus,
     IndexStatusResponse,
     RegisterRepositoryRequest,
     RepositoryOverview,
     RepositoryRecord,
+    SnapshotDiffSummary,
+    SnapshotRecord,
+    SnapshotSourceDiffResponse,
     SuggestionItem,
     SymbolSummaryItem,
     SymbolType,
+    TextSearchResponse,
     TreeNode,
     utc_now,
 )
@@ -127,3 +132,73 @@ def get_suggestions(
 ) -> list[SuggestionItem]:
     """Return codebase-aware starter queries and high-impact function suggestions."""
     return service.get_repository_suggestions(repository_id)
+
+
+@router.get("/{repository_id}/snapshots", response_model=list[SnapshotRecord])
+def list_snapshots(
+    repository_id: str,
+    service: RepoMindService = Depends(get_service),
+) -> list[SnapshotRecord]:
+    """List persisted graph snapshots for a repository (newest first)."""
+    return service.list_snapshots(repository_id)
+
+
+@router.get("/{repository_id}/snapshots/compare", response_model=SnapshotDiffSummary)
+def compare_snapshots(
+    repository_id: str,
+    from_snapshot: str = Query(..., min_length=1),
+    to_snapshot: str = Query(..., min_length=1),
+    service: RepoMindService = Depends(get_service),
+) -> SnapshotDiffSummary:
+    """Compare two persisted snapshots and return structural node/edge differences."""
+    return service.compare_snapshots(repository_id, from_snapshot, to_snapshot)
+
+
+@router.get("/{repository_id}/activity", response_model=list[ActivityEventItem])
+def get_repository_activity(
+    repository_id: str,
+    limit: int = Query(default=30, ge=1, le=100),
+    service: RepoMindService = Depends(get_service),
+) -> list[ActivityEventItem]:
+    """Return genuine chronological repository events derived from persisted tables."""
+    return service.get_activity_events(repository_id, limit=limit)
+
+
+@router.get("/{repository_id}/text-search", response_model=TextSearchResponse)
+def text_search_repository(
+    repository_id: str,
+    q: str = Query(..., min_length=1),
+    language: str | None = Query(default=None),
+    directory: str | None = Query(default=None),
+    extension: str | None = Query(default=None),
+    limit: int = Query(default=80, ge=1, le=200),
+    service: RepoMindService = Depends(get_service),
+) -> TextSearchResponse:
+    """Exact case-insensitive text search across safe, non-binary repository files."""
+    return service.text_search_repository(
+        repository_id,
+        q,
+        language=language,
+        directory=directory,
+        extension=extension,
+        limit=limit,
+    )
+
+
+@router.get("/{repository_id}/snapshots/source-diff", response_model=SnapshotSourceDiffResponse)
+def get_snapshot_source_diff(
+    repository_id: str,
+    from_snapshot: str = Query(..., min_length=1),
+    to_snapshot: str = Query(..., min_length=1),
+    file_path: str = Query(..., min_length=1),
+    symbol_id: str | None = Query(default=None),
+    service: RepoMindService = Depends(get_service),
+) -> SnapshotSourceDiffResponse:
+    """Compare persisted symbol code chunks for a file or symbol across two snapshots."""
+    return service.get_snapshot_source_diff(
+        repository_id,
+        from_snapshot,
+        to_snapshot,
+        file_path,
+        symbol_id=symbol_id,
+    )

@@ -69,39 +69,47 @@ export function EvaluationPanel({
             <div className="metric-box">
               <div className="metric-label">Edge Precision / Recall</div>
               <div className="metric-value">
-                {(graphMetrics.edge_precision ?? 1).toFixed(2)} / {(graphMetrics.edge_recall ?? 1).toFixed(2)}
+                {graphMetrics.edge_precision != null ? graphMetrics.edge_precision.toFixed(2) : "—"} /{" "}
+                {graphMetrics.edge_recall != null ? graphMetrics.edge_recall.toFixed(2) : "—"}
               </div>
             </div>
             <div className="metric-box">
               <div className="metric-label">Retrieval Recall@5</div>
-              <div className="metric-value">{(retrievalMetrics.recall_at_5 ?? 1).toFixed(2)}</div>
+              <div className="metric-value">
+                {retrievalMetrics.recall_at_5 != null ? retrievalMetrics.recall_at_5.toFixed(2) : "—"}
+              </div>
             </div>
             <div className="metric-box">
               <div className="metric-label">MRR</div>
-              <div className="metric-value">{(retrievalMetrics.mrr ?? 1).toFixed(2)}</div>
+              <div className="metric-value">
+                {retrievalMetrics.mrr != null ? retrievalMetrics.mrr.toFixed(2) : "—"}
+              </div>
             </div>
             <div className="metric-box">
               <div className="metric-label">Citation Accuracy</div>
               <div className="metric-value text-emerald">
-                {(citationMetrics.citation_accuracy ?? 1).toFixed(2)}
+                {citationMetrics.citation_accuracy != null ? citationMetrics.citation_accuracy.toFixed(2) : "—"}
               </div>
             </div>
             <div className="metric-box">
               <div className="metric-label">Query Latency (Avg / P50 / P95)</div>
               <div className="metric-value">
-                {(opMetrics.avg_query_ms ?? 0).toFixed(1)} / {(opMetrics.p50_query_ms ?? 0).toFixed(1)} /{" "}
-                {(opMetrics.p95_query_ms ?? 0).toFixed(1)} ms
+                {opMetrics.avg_query_ms != null ? opMetrics.avg_query_ms.toFixed(1) : "—"} /{" "}
+                {opMetrics.p50_query_ms != null ? opMetrics.p50_query_ms.toFixed(1) : "—"} /{" "}
+                {opMetrics.p95_query_ms != null ? opMetrics.p95_query_ms.toFixed(1) : "—"} ms
               </div>
             </div>
             <div className="metric-box">
               <div className="metric-label">Graph Cache Hit Ratio</div>
               <div className="metric-value text-emerald">
-                {((opMetrics.cache_hit_ratio ?? 0) * 100).toFixed(1)}%
+                {opMetrics.cache_hit_ratio != null ? `${(opMetrics.cache_hit_ratio * 100).toFixed(1)}%` : "—"}
               </div>
             </div>
             <div className="metric-box">
               <div className="metric-label">Avg Context Tokens</div>
-              <div className="metric-value">{(opMetrics.avg_context_tokens ?? 0).toFixed(0)}</div>
+              <div className="metric-value">
+                {opMetrics.avg_context_tokens != null ? opMetrics.avg_context_tokens.toFixed(0) : "—"}
+              </div>
             </div>
           </div>
 
